@@ -224,12 +224,7 @@ impl AudioCapture {
     /// Returns `None` if no chunk is available yet, or if the receiver has
     /// been taken via [`take_receiver`].
     pub fn try_recv_chunk(&self) -> Option<Vec<f32>> {
-        self.chunk_rx
-            .lock()
-            .unwrap()
-            .as_ref()?
-            .try_recv()
-            .ok()
+        self.chunk_rx.lock().unwrap().as_ref()?.try_recv().ok()
     }
 
     /// Block until the next chunk of resampled audio is available.

@@ -64,9 +64,9 @@ impl DeepseekProvider {
         let client = DeepSeek::new(
             api_key,
             Some("deepseek-chat".into()),
-            Some(4096),                       // max_tokens — generous for translation output
-            Some(0.3),                        // temperature — low for deterministic translations
-            Some(30),                         // 30-second timeout
+            Some(4096), // max_tokens — generous for translation output
+            Some(0.3),  // temperature — low for deterministic translations
+            Some(30),   // 30-second timeout
             Some(TRANSLATION_SYSTEM_PROMPT.into()), // fixed system prompt
         );
 
@@ -98,9 +98,7 @@ impl TranslationProvider for DeepseekProvider {
         }
 
         // Build the user message with the target language instruction.
-        let user_content = format!(
-            "Translate the following text to {target_lang}.\n\n{source}"
-        );
+        let user_content = format!("Translate the following text to {target_lang}.\n\n{source}");
 
         let messages = [ChatMessage::user().content(&user_content).build()];
 
@@ -117,16 +115,27 @@ impl TranslationProvider for DeepseekProvider {
             )
         })?;
 
-        let response = handle.block_on(async { client.chat(&messages).await }).map_err(|e| {
-            let msg = e.to_string();
-            if msg.contains("Auth") || msg.contains("auth") || msg.contains("401") || msg.contains("403") {
-                TranslationError::ApiError("Authentication failed — check your DeepSeek API key".into())
-            } else if msg.contains("timeout") || msg.contains("Timeout") || msg.contains("timed out") {
-                TranslationError::NetworkError("DeepSeek API request timed out".into())
-            } else {
-                TranslationError::ApiError(format!("DeepSeek API error: {msg}"))
-            }
-        })?;
+        let response = handle
+            .block_on(async { client.chat(&messages).await })
+            .map_err(|e| {
+                let msg = e.to_string();
+                if msg.contains("Auth")
+                    || msg.contains("auth")
+                    || msg.contains("401")
+                    || msg.contains("403")
+                {
+                    TranslationError::ApiError(
+                        "Authentication failed — check your DeepSeek API key".into(),
+                    )
+                } else if msg.contains("timeout")
+                    || msg.contains("Timeout")
+                    || msg.contains("timed out")
+                {
+                    TranslationError::NetworkError("DeepSeek API request timed out".into())
+                } else {
+                    TranslationError::ApiError(format!("DeepSeek API error: {msg}"))
+                }
+            })?;
 
         let translated = response.text().ok_or_else(|| {
             TranslationError::ApiError("DeepSeek returned an empty response".into())
@@ -245,10 +254,7 @@ mod tests {
         let result = provider.translate("Hello, how are you?", "ja");
         match result {
             Ok(translated) => {
-                assert!(
-                    !translated.is_empty(),
-                    "translation should not be empty"
-                );
+                assert!(!translated.is_empty(), "translation should not be empty");
                 eprintln!("Translated: {translated}");
             }
             Err(TranslationError::NetworkError(e)) => {
@@ -260,4 +266,3 @@ mod tests {
         }
     }
 }
-

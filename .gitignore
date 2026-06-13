@@ -1,3 +1,13 @@
 .specman
 .env
-target
+target/
+release-artifacts/
+artifacts/
+
+# IDE
+.vscode/settings.json
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db

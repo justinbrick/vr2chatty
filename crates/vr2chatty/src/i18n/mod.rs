@@ -12,7 +12,10 @@ pub enum I18nError {
     /// The i18n directory does not exist or is not readable.
     DirNotFound(std::io::Error),
     /// A `.ftl` file could not be read.
-    FileRead { path: String, source: std::io::Error },
+    FileRead {
+        path: String,
+        source: std::io::Error,
+    },
     /// A `.ftl` file contains invalid Fluent syntax or could not be added to the bundle.
     ParseError { path: String, message: String },
     /// No `.ftl` files were found in the i18n directory.
@@ -69,7 +72,9 @@ impl Localization {
                     if trimmed.is_empty() || trimmed.starts_with('#') {
                         return None;
                     }
-                    trimmed.split_once('=').map(|(key, _)| key.trim().to_string())
+                    trimmed
+                        .split_once('=')
+                        .map(|(key, _)| key.trim().to_string())
                 })
                 .collect();
 
@@ -77,9 +82,7 @@ impl Localization {
                 en_us_keys = keys.clone();
             }
 
-            let lang_id: LanguageIdentifier = locale
-                .parse()
-                .unwrap_or_else(|_| langid!("en-US"));
+            let lang_id: LanguageIdentifier = locale.parse().unwrap_or_else(|_| langid!("en-US"));
 
             let mut bundle = FluentBundle::new(vec![lang_id]);
             let resource = FluentResource::try_new(ftl_source).map_err(|(_, errors)| {
@@ -139,7 +142,11 @@ impl Localization {
     }
 
     /// Retrieve a localized string with Fluent variable substitution.
-    pub fn get_with_args(&self, key: &str, args: &HashMap<&str, fluent::FluentValue>) -> Option<String> {
+    pub fn get_with_args(
+        &self,
+        key: &str,
+        args: &HashMap<&str, fluent::FluentValue>,
+    ) -> Option<String> {
         let mut fluent_args = FluentArgs::new();
         for (k, v) in args {
             fluent_args.set(*k, v.clone());
