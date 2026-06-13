@@ -1,0 +1,54 @@
+[package]
+name = "vr2chatty"
+version = "0.1.0"
+edition = "2021"
+description = "AI-powered speech-to-text dictation and translation for VRChat via OSC"
+license = "MIT"
+
+[dependencies]
+# UI framework — GPU-accelerated, cross-platform (Linux + Windows)
+gpui = { git = "https://github.com/zed-industries/zed", rev = "138139f" }
+gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "138139f", features = [
+    "wayland",
+] }
+
+# Speech-to-text (local Whisper inference, batch mode, GGML models)
+whisper-rs = "0.16"
+
+# LLM abstraction; Deepseek chat provider for translation
+llm = { version = "1", features = ["deepseek"] }
+reqwest = { version = "0.12", default-features = false, features = [
+    "rustls-tls",
+] }
+
+# Fluent localization system
+fluent = "0.17"
+fluent-bundle = "0.16"
+unic-langid = "0.9"
+unic-langid-macros = "0.9"
+
+# OSC 1.0 encoding and UDP transport
+rosc = "0.11"
+
+# Cross-platform audio capture (microphone input)
+cpal = "0.18"
+
+# Async sample rate converter (resample capture → 16 kHz mono)
+rubato = "3"
+
+# Voice activity detection (earshot) for silence-delimited chunking
+earshot = "1.1"
+
+# Async runtime (single-threaded, required by llm and OSC networking)
+tokio = { version = "1", features = ["rt", "macros", "net", "sync"] }
+
+# Futures channels (for oneshot used by gpui file dialogs)
+futures = "0.3"
+
+# Diagnostic logging (configurable verbosity via RUST_LOG)
+log = "0.4"
+env_logger = "0.11"
+
+# Settings serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

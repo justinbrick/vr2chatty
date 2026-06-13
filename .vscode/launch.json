@@ -1,0 +1,42 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "type": "lldb",
+            "request": "launch",
+            "name": "Debug vr2chatty",
+            "cargo": {
+                "args": [
+                    "build",
+                    "--bin=vr2chatty",
+                    "--package=vr2chatty"
+                ],
+                "filter": {
+                    "name": "vr2chatty",
+                    "kind": "bin"
+                }
+            },
+            "args": [],
+            "cwd": "${workspaceFolder}",
+            "envFile": "${workspaceFolder}/.env"
+        },
+        {
+            "type": "lldb",
+            "request": "launch",
+            "name": "Test vr2chatty (with .env)",
+            "cargo": {
+                "args": [
+                    "test",
+                    "--package=vr2chatty"
+                ],
+                "filter": {
+                    "name": "vr2chatty",
+                    "kind": "test"
+                }
+            },
+            "args": [],
+            "cwd": "${workspaceFolder}",
+            "envFile": "${workspaceFolder}/.env"
+        }
+    ]
+}
