@@ -50,13 +50,13 @@ jobs:
             libxcb1-dev
 
       # ── Windows system dependencies ────────────────────────────────
-      - name: Install Windows system dependencies
-        if: runner.os == 'Windows'
-        run: |
-          # LLVM/clang is needed by whisper-rs (bindgen).
-          # Use chocolatey to install it.
-          choco install llvm -y --version=18.1.8
-          echo "LIBCLANG_PATH=C:\\Program Files\\LLVM\\bin" >> $env:GITHUB_ENV
+      # - name: Install Windows system dependencies
+      #   if: runner.os == 'Windows'
+      #   run: |
+      #     # LLVM/clang is needed by whisper-rs (bindgen).
+      #     # Use chocolatey to install it.
+      #     choco install llvm -y --version=18.1.8
+      #     echo "LIBCLANG_PATH=C:\\Program Files\\LLVM\\bin" >> $env:GITHUB_ENV
 
       - name: Cache Cargo registry
         uses: actions/cache@v4
