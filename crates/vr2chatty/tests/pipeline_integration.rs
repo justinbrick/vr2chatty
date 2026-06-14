@@ -585,7 +585,9 @@ fn whitespace_translation_still_sends_source() {
 
     // The UDP listener SHOULD receive the source text.
     let mut buf = [0u8; 2048];
-    let (n, _src) = listener.recv_from(&mut buf).expect("listener should receive OSC");
+    let (n, _src) = listener
+        .recv_from(&mut buf)
+        .expect("listener should receive OSC");
     let (remaining, packet) = rosc::decoder::decode_udp(&buf[..n]).expect("failed to decode OSC");
     assert!(remaining.is_empty());
     match packet {
@@ -595,7 +597,10 @@ fn whitespace_translation_still_sends_source() {
             // send_chatbox trims leading/trailing whitespace, so the leading
             // spaces and newline are stripped, leaving only the source text.
             let expected_osc_text = "some speech";
-            assert_eq!(msg.args[0], rosc::OscType::String(expected_osc_text.to_string()));
+            assert_eq!(
+                msg.args[0],
+                rosc::OscType::String(expected_osc_text.to_string())
+            );
         }
         _ => panic!("expected an OscMessage"),
     }

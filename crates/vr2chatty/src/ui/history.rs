@@ -3,10 +3,10 @@
 // Shows the last N entries (source → translated) in a compact scrollable list.
 
 use gpui::{
-    div, relative, App, FontWeight, IntoElement, ParentElement, RenderOnce,
-    SharedString, Styled, Window,
+    div, relative, App, FontWeight, IntoElement, ParentElement, RenderOnce, SharedString, Styled,
+    Window,
 };
-use gpui_component::{h_flex, v_flex, ActiveTheme as _, scroll::ScrollableElement};
+use gpui_component::{h_flex, scroll::ScrollableElement, v_flex, ActiveTheme as _};
 
 /// A single history entry row.
 #[derive(IntoElement)]
@@ -116,12 +116,9 @@ impl RenderOnce for HistoryList {
                 .size_full()
                 .items_center()
                 .justify_center()
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(muted)
-                        .child(SharedString::from("No history yet — start dictating to see results")),
-                )
+                .child(div().text_sm().text_color(muted).child(SharedString::from(
+                    "No history yet — start dictating to see results",
+                )))
                 .into_any_element();
         }
 
@@ -135,9 +132,14 @@ impl RenderOnce for HistoryList {
             .border_color(border.opacity(0.3))
             .rounded_md()
             .overflow_y_scrollbar()
-            .children(entries.into_iter().enumerate().map(|(i, (source, translated))| {
-                HistoryEntry::new(total - i, source, translated).into_any_element()
-            }))
+            .children(
+                entries
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (source, translated))| {
+                        HistoryEntry::new(total - i, source, translated).into_any_element()
+                    }),
+            )
             .into_any_element()
     }
 }

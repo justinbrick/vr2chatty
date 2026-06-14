@@ -7,8 +7,8 @@
 // Also used for the API key field in settings to provide consistent masking.
 
 use gpui::{
-    div, App, InteractiveElement, IntoElement, ParentElement,
-    RenderOnce, SharedString, Styled, Window,
+    div, App, InteractiveElement, IntoElement, ParentElement, RenderOnce, SharedString, Styled,
+    Window,
 };
 use gpui_component::ActiveTheme as _;
 

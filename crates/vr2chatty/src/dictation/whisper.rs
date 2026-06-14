@@ -6,7 +6,14 @@
 use super::{SttError, SttProvider};
 use log::info;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::runtime::Handle;
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
+
+/// Maximum time allowed for a single transcription.
+/// If inference takes longer than this, the task is killed.
+const TRANSCRIPTION_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// A speech-to-text provider using local Whisper inference via `whisper-rs`.
 ///
@@ -14,16 +21,31 @@ use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextPar
 /// path to a GGML-format Whisper model before dictation can begin.
 /// Model selection in the UI is handled via gpui's `FileDialog`.
 pub struct WhisperProvider {
-    context: Option<WhisperContext>,
+    context: Option<Arc<WhisperContext>>,
     model_path: Option<PathBuf>,
+    /// The Tokio runtime handle, captured at construction time so
+    /// `spawn_blocking` + `timeout` work from any thread.
+    runtime: Option<Handle>,
 }
 
 impl WhisperProvider {
     /// Create a new, unconfigured provider.
+    ///
+    /// Captures the current Tokio runtime handle. If called outside a Tokio
+    /// runtime, the handle will be `None` and transcription will fail with an
+    /// error.
     pub fn new() -> Self {
+        let runtime = Handle::try_current().ok();
+        if runtime.is_none() {
+            log::warn!(
+                "WhisperProvider created outside Tokio runtime — \
+                 transcription will fail"
+            );
+        }
         Self {
             context: None,
             model_path: None,
+            runtime,
         }
     }
 
@@ -42,7 +64,7 @@ impl WhisperProvider {
                 ))
             })?;
 
-        self.context = Some(ctx);
+        self.context = Some(Arc::new(ctx));
         self.model_path = Some(path.to_path_buf());
 
         info!("Whisper model loaded successfully");
@@ -61,6 +83,52 @@ impl Default for WhisperProvider {
     }
 }
 
+/// Offload synchronous Whisper inference to a blocking Tokio task, gated by
+/// a 30-second timeout.  Takes owned data so the future is `'static`.
+async fn run_transcription(
+    ctx: Arc<WhisperContext>,
+    samples: Vec<f32>,
+) -> Result<Result<Result<String, SttError>, tokio::task::JoinError>, tokio::time::error::Elapsed> {
+    tokio::time::timeout(
+        TRANSCRIPTION_TIMEOUT,
+        tokio::task::spawn_blocking(move || {
+            let mut state = ctx.create_state().map_err(|e| {
+                SttError::InferenceFailed(format!("failed to create whisper state: {e:?}"))
+            })?;
+
+            let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 5 });
+            params.set_language(Some("en"));
+            params.set_print_special(false);
+            params.set_print_progress(false);
+            params.set_print_realtime(false);
+            params.set_print_timestamps(false);
+
+            state.full(params, &samples).map_err(|e| {
+                SttError::InferenceFailed(format!("whisper inference failed: {e:?}"))
+            })?;
+
+            let num_segments = state.full_n_segments();
+            if num_segments == 0 {
+                return Ok(String::new());
+            }
+
+            let mut text = String::new();
+            for i in 0..num_segments {
+                if let Some(segment) = state.get_segment(i) {
+                    let segment_text = segment.to_string();
+                    if !text.is_empty() && !segment_text.is_empty() {
+                        text.push(' ');
+                    }
+                    text.push_str(segment_text.trim());
+                }
+            }
+
+            Ok(text)
+        }),
+    )
+    .await
+}
+
 impl SttProvider for WhisperProvider {
     fn transcribe(&self, samples: &[f32]) -> Result<String, SttError> {
         let ctx = self.context.as_ref().ok_or(SttError::ModelNotLoaded)?;
@@ -69,49 +137,32 @@ impl SttProvider for WhisperProvider {
             return Err(SttError::AudioBufferEmpty);
         }
 
-        // Create a fresh state for each transcription call.
-        let mut state = ctx.create_state().map_err(|e| {
-            SttError::InferenceFailed(format!("failed to create whisper state: {e:?}"))
+        // Clone the Arc (cheap) and samples for the blocking task.
+        let ctx = Arc::clone(ctx);
+        let samples = samples.to_vec();
+
+        // Bridge from synchronous SttProvider::transcribe to a blocking task
+        // gated by a 30-second timeout.
+        let handle = self.runtime.as_ref().ok_or_else(|| {
+            SttError::InferenceFailed(
+                "Tokio runtime not available — cannot run transcription".into(),
+            )
         })?;
 
-        // Configure inference parameters.
-        // Greedy sampling is used for predictable, low-latency results.
-        let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 5 });
+        let result = handle.block_on(run_transcription(ctx, samples));
 
-        // Default language: English. The user's target language selection
-        // in the UI applies to *translation*, not the STT language.
-        // For multilingual models, this can be set to "auto" for auto-detection.
-        params.set_language(Some("en"));
-
-        // Suppress verbose output from whisper.cpp internals.
-        params.set_print_special(false);
-        params.set_print_progress(false);
-        params.set_print_realtime(false);
-        params.set_print_timestamps(false);
-
-        // Run the full pipeline: PCM → mel spectrogram → encoder → decoder → text.
-        state
-            .full(params, samples)
-            .map_err(|e| SttError::InferenceFailed(format!("whisper inference failed: {e:?}")))?;
-
-        // Collect text from all segments.
-        let num_segments = state.full_n_segments();
-        if num_segments == 0 {
-            return Ok(String::new());
+        // Unwrap the three-layer Result: outer is timeout, middle is JoinHandle,
+        // inner is the transcription result.
+        match result {
+            Err(_elapsed) => Err(SttError::InferenceFailed(
+                "transcription timed out after 30 seconds".into(),
+            )),
+            Ok(Err(_join_err)) => Err(SttError::InferenceFailed(
+                "transcription task panicked".into(),
+            )),
+            Ok(Ok(Err(e))) => Err(e),
+            Ok(Ok(Ok(text))) => Ok(text),
         }
-
-        let mut text = String::new();
-        for i in 0..num_segments {
-            if let Some(segment) = state.get_segment(i) {
-                let segment_text = segment.to_string();
-                if !text.is_empty() && !segment_text.is_empty() {
-                    text.push(' ');
-                }
-                text.push_str(segment_text.trim());
-            }
-        }
-
-        Ok(text)
     }
 
     fn name(&self) -> &str {
@@ -184,6 +235,13 @@ mod tests {
         let samples: Vec<f32> = (0..16000)
             .map(|i| (i as f32 * 440.0 * 2.0 * std::f32::consts::PI / 16000.0).sin() * 0.1)
             .collect();
+
+        // Transcription now requires a Tokio runtime for the 30-second timeout.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("failed to build tokio runtime");
+        let _guard = rt.enter();
 
         // Transcription of a pure tone will likely return empty or nonsense,
         // but the pipeline should not crash.

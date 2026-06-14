@@ -195,6 +195,16 @@ impl ChunkedPipeline {
                             // Confirmed: silence has lasted long enough.
                             self.finalize_chunk(&mut events);
                         }
+                    } else {
+                        // Invariant broken: last_speech_time should always be
+                        // Some while in Listening or SilencePending. Force-
+                        // finalize to recover instead of silently stalling.
+                        warn!(
+                            "Pipeline: last_speech_time is None in {:?} state — \
+                             force-finalizing to recover",
+                            self.state
+                        );
+                        self.finalize_chunk(&mut events);
                     }
                 } else {
                     // Idle state with no voice: discard old audio to keep
@@ -210,16 +220,28 @@ impl ChunkedPipeline {
                 }
             }
 
-            // Check for max chunk duration (continuous speech without pause).
-            if self.state == PipelineState::Listening {
+            // Check for max chunk duration (continuous speech or prolonged
+            // silence-pending without finalization).
+            if self.state == PipelineState::Listening || self.state == PipelineState::SilencePending
+            {
                 if let Some(start) = self.speech_start_time {
                     if start.elapsed() >= MAX_CHUNK_DURATION {
                         warn!(
-                            "Pipeline: max chunk duration ({} s) reached, force-finalizing",
-                            MAX_CHUNK_DURATION.as_secs()
+                            "Pipeline: max chunk duration ({} s) reached in {:?}, force-finalizing",
+                            MAX_CHUNK_DURATION.as_secs(),
+                            self.state
                         );
                         self.finalize_chunk(&mut events);
                     }
+                } else {
+                    // Invariant broken: speech_start_time should always be Some
+                    // while in Listening or SilencePending.
+                    warn!(
+                        "Pipeline: speech_start_time is None in {:?} state — \
+                         force-finalizing to recover",
+                        self.state
+                    );
+                    self.finalize_chunk(&mut events);
                 }
             }
         }
