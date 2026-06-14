@@ -1,5 +1,5 @@
 use gpui::{
-    div, prelude::*, px, rgb, size, App, Bounds, ClickEvent, Context, FocusHandle, Focusable,
+    div, prelude::*, px, size, App, Bounds, ClickEvent, Context, FocusHandle, Focusable,
     InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, SharedString,
     StatefulInteractiveElement, Styled, Window, WindowBounds, WindowOptions,
 };
@@ -20,19 +20,20 @@ mod ui;
 
 use audio::AudioCapture;
 use dictation::whisper::WhisperProvider;
+use gpui_component::{h_flex, scroll::ScrollableElement, v_flex, ActiveTheme as _, Root};
 use osc::OscClient;
 use pipeline::{ChunkedPipeline, PipelineEvent, PipelineState};
 use translation::deepseek::DeepseekProvider;
 use translation::TranslationProvider;
+use ui::{ActiveField, DisplayPanel, DisplayPanelProps, StatusRow};
 
-/// Which input field currently has keyboard focus.
+/// Which page is currently displayed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum ActiveField {
-    None,
-    SilenceThreshold,
-    OscTarget,
-    TargetLanguage,
-    ApiKey,
+enum CurrentPage {
+    /// Main display panel with translation output and history.
+    Main,
+    /// Settings form for configuring providers, language, and thresholds.
+    Settings,
 }
 
 /// The root view for the main application window.
@@ -47,6 +48,7 @@ struct RootView {
     available_locales: Vec<String>,
 
     // ── UI State ────────────────────────────────────────────────
+    current_page: CurrentPage,
     focused_field: ActiveField,
     focus_handle: FocusHandle,
 
@@ -56,11 +58,14 @@ struct RootView {
     translation_error: Option<String>,
     stt_error: Option<String>,
     osc_unreachable: bool,
-    last_successful_translation: Option<String>,
     pipeline_state: PipelineState,
     is_dictating: bool,
     stt_configured: bool,
     translator_configured: bool,
+
+    // ── History ─────────────────────────────────────────────────
+    /// Last N history entries: (source, translated) pairs, newest first.
+    history: Vec<(String, String)>,
 
     // ── Pipeline & Audio ────────────────────────────────────────
     pipeline: Arc<Mutex<ChunkedPipeline>>,
@@ -71,7 +76,7 @@ struct RootView {
 }
 
 impl RootView {
-    /// Apply pipeline events to update display state.
+    /// Apply pipeline events to update display state and history.
     fn apply_events(&mut self, events: &[PipelineEvent]) {
         for event in events {
             match event {
@@ -80,9 +85,12 @@ impl RootView {
                     source,
                     osc_result,
                 } => {
+                    // Push to history (newest first), cap at 5
+                    self.history.insert(0, (source.clone(), translated.clone()));
+                    self.history.truncate(5);
+
                     self.translated_text = Some(translated.clone());
                     self.source_text = Some(source.clone());
-                    self.last_successful_translation = Some(translated.clone());
                     self.translation_error = None;
                     self.stt_error = None;
                     self.osc_unreachable =
@@ -104,18 +112,49 @@ impl RootView {
         }
     }
 
+    /// Push text into the currently focused field.
+    fn insert_text(&mut self, text: &str) {
+        match self.focused_field {
+            ActiveField::SilenceThreshold => {
+                if text.chars().all(|c| c.is_ascii_digit() || c == '.') {
+                    self.silence_threshold_secs.push_str(text);
+                }
+            }
+            ActiveField::OscTarget => {
+                self.osc_target.push_str(text);
+            }
+            ActiveField::TargetLanguage => {
+                self.target_language.push_str(text);
+            }
+            ActiveField::ApiKey => {
+                self.api_key.push_str(text);
+            }
+            ActiveField::None => {}
+        }
+    }
+
     /// Handle key events for text input fields.
     fn handle_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
         if self.focused_field == ActiveField::None {
             return;
         }
 
-        // Handle special keys first
         let key = &event.keystroke.key;
+        let modifiers = &event.keystroke.modifiers;
 
-        // Escape or Enter: defocus the current field
+        // Ctrl+V / Cmd+V: paste from clipboard
+        if key.as_str() == "v" && (modifiers.control || modifiers.platform) {
+            if let Some(item) = cx.read_from_clipboard() {
+                if let Some(text) = item.text() {
+                    self.insert_text(&text);
+                    cx.notify();
+                }
+            }
+            return;
+        }
+
+        // Escape or Enter: defocus and apply
         if matches!(key.as_str(), "escape" | "enter") {
-            // Apply the current field's value before defocusing
             match self.focused_field {
                 ActiveField::SilenceThreshold => {
                     if let Ok(val) = self.silence_threshold_secs.parse::<f64>() {
@@ -138,8 +177,6 @@ impl RootView {
                 }
                 ActiveField::ApiKey => {
                     if let Ok(mut p) = self.pipeline.lock() {
-                        // Update the translator's API key
-                        // We need to replace the translator
                         let mut translator = DeepseekProvider::new();
                         translator.set_api_key(&self.api_key);
                         self.translator_configured = translator.is_configured();
@@ -179,28 +216,11 @@ impl RootView {
         if text.is_empty() {
             return;
         }
-        match self.focused_field {
-            ActiveField::SilenceThreshold => {
-                if text.chars().all(|c| c.is_ascii_digit() || c == '.') {
-                    self.silence_threshold_secs.push_str(text);
-                }
-            }
-            ActiveField::OscTarget => {
-                self.osc_target.push_str(text);
-            }
-            ActiveField::TargetLanguage => {
-                self.target_language.push_str(text);
-            }
-            ActiveField::ApiKey => {
-                self.api_key.push_str(text);
-            }
-            ActiveField::None => {}
-        }
+        self.insert_text(text);
         cx.notify();
     }
 
-    /// Open a file dialog for Whisper model selection. The result
-    /// is polled in the next render cycle.
+    /// Open a file dialog for Whisper model selection.
     fn open_model_dialog(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let options = gpui::PathPromptOptions {
             files: true,
@@ -213,9 +233,10 @@ impl RootView {
     }
 }
 
-impl Render for RootView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // ── Poll for pipeline events ─────────────────────────
+impl RootView {
+    /// Render the event-polling preamble (shared across pages).
+    /// Returns `true` if a re-render notification is needed.
+    fn poll_events_and_dialogs(&mut self, cx: &mut Context<Self>) {
         let pending_events: Vec<Vec<PipelineEvent>> = {
             let mut all = Vec::new();
             if let Some(ref rx) = self.event_rx {
@@ -229,7 +250,6 @@ impl Render for RootView {
             self.apply_events(events);
         }
 
-        // ── Poll for model file dialog result ────────────────
         let mut model_updated = false;
         if let Some(ref mut rx) = self.pending_model_rx {
             if let Ok(Some(result)) = rx.try_recv() {
@@ -267,461 +287,527 @@ impl Render for RootView {
             }
         }
 
-        let needs_notify = !pending_events.is_empty() || model_updated;
-        if needs_notify {
+        if !pending_events.is_empty() || model_updated {
             cx.notify();
         }
+    }
+}
 
-        // ── Helper: render a settings text field ─────────────
-        let render_field = |label: &str,
-                            value: &str,
-                            field: ActiveField,
-                            focused: ActiveField,
-                            is_password: bool| {
-            let active = focused == field;
-            let border = if active { rgb(0x5588CC) } else { rgb(0x444455) };
-            let bg = if active { rgb(0x1E1E3A) } else { rgb(0x15152A) };
-            let display = if is_password && !value.is_empty() {
-                "*".repeat(value.len().min(16))
-            } else if value.is_empty() {
-                "(click to edit)".to_string()
-            } else {
-                value.to_string()
-            };
+impl Render for RootView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.poll_events_and_dialogs(cx);
 
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .py_1()
-                .gap_2()
-                .child(
-                    div()
-                        .text_color(rgb(0x888899))
-                        .text_sm()
-                        .flex_shrink_0()
-                        .w(px(160.0))
-                        .child(SharedString::from(label)),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .px_2()
-                        .py_0p5()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(border)
-                        .bg(bg)
-                        .text_color(if value.is_empty() {
-                            rgb(0x666666)
-                        } else {
-                            rgb(0xCCCCDD)
-                        })
-                        .cursor_text()
-                        .id(format!("field-{:?}", field))
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
-                            this.focused_field = field;
-                            cx.notify();
-                        }))
-                        .child(SharedString::from(display)),
-                )
-        };
+        match self.current_page {
+            CurrentPage::Main => self.render_main_page(cx).into_any_element(),
+            CurrentPage::Settings => self.render_settings_page(cx).into_any_element(),
+        }
+    }
+}
 
-        // ── Helper: render action buttons ─────────────────────
-        let render_button = |label: &str, is_primary: bool, on_click_label: &'static str| {
-            let bg_color = if is_primary {
-                rgb(0x2A6A2A)
-            } else {
-                rgb(0x3A3A5C)
-            };
-            div()
-                .px_3()
-                .py_1()
-                .rounded_md()
-                .bg(bg_color)
-                .text_color(rgb(0xFFFFFF))
-                .cursor_pointer()
-                .id(on_click_label)
-                .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
-                    match on_click_label {
-                        "start" => {
-                            this.is_dictating = true;
-                        }
-                        "stop" => {
-                            this.is_dictating = false;
-                        }
-                        "browse" => {
-                            this.open_model_dialog(_window, cx);
-                        }
-                        "clear-model" => {
-                            this.model_path = None;
-                            this.stt_configured = false;
-                            if let Ok(mut p) = this.pipeline.lock() {
-                                let new_stt: Box<dyn dictation::SttProvider> =
-                                    Box::new(WhisperProvider::new());
-                                p.update_stt(new_stt);
-                            }
-                        }
-                        _ => {}
-                    }
-                    cx.notify();
-                }))
-                .child(SharedString::from(label))
-        };
+// ── Page rendering helpers ────────────────────────────────────────────────
 
-        // ── Build overall layout ──────────────────────────────
+impl RootView {
+    /// Render the main page: title bar + display panel.
+    fn render_main_page(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let history_pairs: Vec<(SharedString, SharedString)> = self
+            .history
+            .iter()
+            .map(|(s, t)| (SharedString::from(s.clone()), SharedString::from(t.clone())))
+            .collect();
+
+        let focus_handle = self.focus_handle.clone();
+        div()
+            .track_focus(&focus_handle)
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            .p_4()
+            // ── Title bar ───────────────────────────────────
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(cx.theme().primary)
+                            .child(SharedString::from("VR2Chatty")),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_3()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(SharedString::from(format!(
+                                        "Pipeline: {:?} | {}",
+                                        self.pipeline_state,
+                                        if self.is_dictating {
+                                            "Dictating"
+                                        } else {
+                                            "Idle"
+                                        }
+                                    ))),
+                            )
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(cx.theme().border)
+                                    .bg(cx.theme().muted.opacity(0.1))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .hover(|s| {
+                                        s.bg(cx.theme().primary.opacity(0.15))
+                                            .text_color(cx.theme().primary)
+                                    })
+                                    .cursor_pointer()
+                                    .text_sm()
+                                    .id("open-settings")
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                                        this.current_page = CurrentPage::Settings;
+                                        this.focused_field = ActiveField::None;
+                                        cx.notify();
+                                    }))
+                                    .child(SharedString::from("\u{2699} Settings")),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .overflow_hidden()
+                    .child(DisplayPanel::new(DisplayPanelProps {
+                        translated_text: self.translated_text.clone().map(Into::into),
+                        source_text: self.source_text.clone().map(Into::into),
+                        translation_error: self.translation_error.clone().map(Into::into),
+                        stt_error: self.stt_error.clone().map(Into::into),
+                        osc_unreachable: self.osc_unreachable,
+                        history: history_pairs,
+                        pipeline_state: SharedString::from(format!("{:?}", self.pipeline_state)),
+                        is_dictating: self.is_dictating,
+                    })),
+            )
+    }
+
+    fn render_settings_page(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let locales = self.available_locales.clone();
+        let current_locale = self.ui_locale.clone();
+        let primary_color = cx.theme().primary;
+        let muted_fg = cx.theme().muted_foreground;
+        let locale_items: Vec<gpui::AnyElement> = locales
+            .iter()
+            .map(|loc| {
+                let is_current = *loc == current_locale;
+                let primary = primary_color;
+                let muted = muted_fg;
+                div()
+                    .px_3()
+                    .py_1()
+                    .hover(move |s| s.bg(primary.opacity(0.1)))
+                    .text_color(if is_current { primary } else { muted })
+                    .child(SharedString::from(loc.clone()))
+                    .into_any_element()
+            })
+            .collect();
+
         let dictation_label = if self.is_dictating {
             "Stop Dictation"
         } else {
             "Start Dictation"
         };
-        let dictation_id = if self.is_dictating { "stop" } else { "start" };
 
-        // Error text for display
-        let error_display: Option<&str> = self
-            .translation_error
-            .as_deref()
-            .or(self.stt_error.as_deref());
+        let focused = self.focused_field;
+        let focus_handle = self.focus_handle.clone();
 
         div()
+            .track_focus(&focus_handle)
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(0x0E0E1A))
-            .text_color(rgb(0xCCCCDD))
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
             .p_4()
             .gap_3()
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
                 this.handle_key_down(event, cx);
             }))
-            // ── Title ────────────────────────────────────────
             .child(
-                div()
-                    .text_lg()
-                    .font_weight(gpui::FontWeight::BOLD)
-                    .text_color(rgb(0x88AACC))
-                    .child(SharedString::from("VR2Chatty")),
+                h_flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .px_3()
+                            .py_1()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .bg(cx.theme().muted.opacity(0.1))
+                            .text_color(cx.theme().muted_foreground)
+                            .hover(|s| {
+                                s.bg(cx.theme().primary.opacity(0.15))
+                                    .text_color(cx.theme().primary)
+                            })
+                            .cursor_pointer()
+                            .text_sm()
+                            .id("back-to-main")
+                            .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                                this.current_page = CurrentPage::Main;
+                                this.focused_field = ActiveField::None;
+                                cx.notify();
+                            }))
+                            .child(SharedString::from("\u{2190} Back")),
+                    )
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(cx.theme().primary)
+                            .child(SharedString::from("Settings")),
+                    ),
             )
-            // ── Pipeline status ──────────────────────────────
             .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(0x666677))
-                    .child(SharedString::from(format!(
-                        "Status: {:?} | Dictating: {}",
-                        self.pipeline_state, self.is_dictating
-                    ))),
-            )
-            // ═══════════ Settings Panel ═══════════════════════
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
+                v_flex()
+                    .flex_1()
                     .gap_2()
                     .p_3()
                     .border_1()
-                    .border_color(rgb(0x333344))
+                    .border_color(cx.theme().border)
                     .rounded_md()
-                    .bg(rgb(0x12122A))
-                    // ── Silence Threshold ───────────────────
-                    .child(render_field(
-                        "Silence Threshold (s)",
-                        &self.silence_threshold_secs,
-                        ActiveField::SilenceThreshold,
-                        self.focused_field,
-                        false,
-                    ))
-                    // ── OSC Target ───────────────────────────
-                    .child(render_field(
-                        "OSC Target",
-                        &self.osc_target,
-                        ActiveField::OscTarget,
-                        self.focused_field,
-                        false,
-                    ))
-                    // ── Target Language ──────────────────────
-                    .child(render_field(
-                        "Target Language",
-                        &self.target_language,
-                        ActiveField::TargetLanguage,
-                        self.focused_field,
-                        false,
-                    ))
-                    // ── API Key ──────────────────────────────
-                    .child(render_field(
-                        "DeepSeek API Key",
-                        &self.api_key,
-                        ActiveField::ApiKey,
-                        self.focused_field,
-                        true,
-                    ))
-                    // ── UI Locale dropdown ───────────────────
+                    .bg(cx.theme().primary.opacity(0.12))
+                    .overflow_y_scrollbar()
                     .child({
-                        let locales = self.available_locales.clone();
-                        let current = self.ui_locale.clone();
-                        div()
-                            .flex()
-                            .flex_row()
+                        let active = focused == ActiveField::SilenceThreshold;
+                        let border = if active {
+                            cx.theme().primary
+                        } else {
+                            cx.theme().border
+                        };
+                        let bg = cx.theme().muted.opacity(0.15);
+                        let display_val = if self.silence_threshold_secs.is_empty() {
+                            SharedString::from("(click to edit)")
+                        } else {
+                            SharedString::from(self.silence_threshold_secs.clone())
+                        };
+                        h_flex()
                             .items_center()
                             .py_1()
                             .gap_2()
                             .child(
                                 div()
-                                    .text_color(rgb(0x888899))
+                                    .text_color(cx.theme().muted_foreground)
                                     .text_sm()
                                     .flex_shrink_0()
                                     .w(px(160.0))
-                                    .child(SharedString::from("UI Language")),
+                                    .child(SharedString::from("Silence Threshold (s)")),
                             )
                             .child(
                                 div()
                                     .flex_1()
-                                    .flex()
-                                    .flex_col()
-                                    .child(
-                                        div()
-                                            .px_2()
-                                            .py_0p5()
-                                            .rounded_md()
-                                            .border_1()
-                                            .border_color(rgb(0x444455))
-                                            .bg(rgb(0x15152A))
-                                            .text_color(rgb(0xCCCCDD))
-                                            .child(SharedString::from(current.as_str())),
-                                    )
-                                    .children(locales.iter().map(|loc| {
-                                        let loc_s = loc.clone();
-                                        let current = current.clone();
-                                        div()
-                                            .px_2()
-                                            .py_0p5()
-                                            .hover(|s| s.bg(rgb(0x222244)))
-                                            .text_color(if *loc == current {
-                                                rgb(0xAACCFF)
-                                            } else {
-                                                rgb(0xAAAACC)
-                                            })
-                                            .cursor_pointer()
-                                            .id(format!("locale-{}", loc))
-                                            .on_click(cx.listener(
-                                                move |this, _: &ClickEvent, _window, cx| {
-                                                    this.ui_locale = loc_s.clone();
-                                                    cx.notify();
-                                                },
-                                            ))
-                                            .child(SharedString::from(loc.clone()))
-                                    })),
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(border)
+                                    .bg(bg)
+                                    .text_color(cx.theme().foreground)
+                                    .cursor_text()
+                                    .id("field-silence-threshold")
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                                        this.focused_field = ActiveField::SilenceThreshold;
+                                        cx.notify();
+                                    }))
+                                    .child(display_val),
                             )
                     })
-                    // ── STT Provider ─────────────────────────
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
+                    .child({
+                        let active = focused == ActiveField::OscTarget;
+                        let border = if active {
+                            cx.theme().primary
+                        } else {
+                            cx.theme().border
+                        };
+                        let bg = cx.theme().muted.opacity(0.15);
+                        let display_val = if self.osc_target.is_empty() {
+                            SharedString::from("(click to edit)")
+                        } else {
+                            SharedString::from(self.osc_target.clone())
+                        };
+                        h_flex()
                             .items_center()
                             .py_1()
                             .gap_2()
                             .child(
                                 div()
-                                    .text_color(rgb(0x888899))
+                                    .text_color(cx.theme().muted_foreground)
                                     .text_sm()
                                     .flex_shrink_0()
                                     .w(px(160.0))
-                                    .child(SharedString::from("Dictation Provider")),
+                                    .child(SharedString::from("OSC Target")),
                             )
                             .child(
                                 div()
                                     .flex_1()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1()
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(border)
+                                    .bg(bg)
+                                    .text_color(cx.theme().foreground)
+                                    .cursor_text()
+                                    .id("field-osc-target")
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                                        this.focused_field = ActiveField::OscTarget;
+                                        cx.notify();
+                                    }))
+                                    .child(display_val),
+                            )
+                    })
+                    .child({
+                        let active = focused == ActiveField::TargetLanguage;
+                        let border = if active {
+                            cx.theme().primary
+                        } else {
+                            cx.theme().border
+                        };
+                        let bg = cx.theme().muted.opacity(0.15);
+                        let display_val = if self.target_language.is_empty() {
+                            SharedString::from("(click to edit)")
+                        } else {
+                            SharedString::from(self.target_language.clone())
+                        };
+                        h_flex()
+                            .items_center()
+                            .py_1()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .text_sm()
+                                    .flex_shrink_0()
+                                    .w(px(160.0))
+                                    .child(SharedString::from("Target Language")),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(border)
+                                    .bg(bg)
+                                    .text_color(cx.theme().foreground)
+                                    .cursor_text()
+                                    .id("field-target-language")
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                                        this.focused_field = ActiveField::TargetLanguage;
+                                        cx.notify();
+                                    }))
+                                    .child(display_val),
+                            )
+                    })
+                    .child({
+                        let active = focused == ActiveField::ApiKey;
+                        let border = if active {
+                            cx.theme().primary
+                        } else {
+                            cx.theme().border
+                        };
+                        let bg = cx.theme().muted.opacity(0.15);
+                        let display_val = if self.api_key.is_empty() {
+                            SharedString::from("(click to edit)")
+                        } else {
+                            SharedString::from("*".repeat(self.api_key.len().min(16)))
+                        };
+                        h_flex()
+                            .items_center()
+                            .py_1()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .text_sm()
+                                    .flex_shrink_0()
+                                    .w(px(160.0))
+                                    .child(SharedString::from("DeepSeek API Key")),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(border)
+                                    .bg(bg)
+                                    .text_color(if self.api_key.is_empty() {
+                                        cx.theme().muted_foreground.opacity(0.6)
+                                    } else {
+                                        cx.theme().foreground
+                                    })
+                                    .cursor_text()
+                                    .id("field-api-key")
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                                        this.focused_field = ActiveField::ApiKey;
+                                        cx.notify();
+                                    }))
+                                    .child(display_val),
+                            )
+                    })
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .py_1()
+                                    .gap_2()
                                     .child(
                                         div()
-                                            .px_2()
-                                            .py_0p5()
-                                            .rounded_md()
-                                            .border_1()
-                                            .border_color(rgb(0x444455))
-                                            .bg(rgb(0x15152A))
-                                            .text_color(if self.stt_configured {
-                                                rgb(0x44CC44)
-                                            } else {
-                                                rgb(0xCC4444)
-                                            })
-                                            .child(SharedString::from(if self.stt_configured {
-                                                "Whisper (local) — loaded"
-                                            } else {
-                                                "Whisper (local) — no model"
-                                            })),
+                                            .text_color(cx.theme().muted_foreground)
+                                            .text_sm()
+                                            .flex_shrink_0()
+                                            .w(px(160.0))
+                                            .child(SharedString::from("UI Language")),
                                     )
                                     .child(
                                         div()
-                                            .flex()
-                                            .flex_row()
-                                            .gap_1()
-                                            .child(render_button("Browse…", false, "browse"))
-                                            .child(if self.model_path.is_some() {
-                                                render_button("Clear", false, "clear-model")
-                                                    .into_any_element()
-                                            } else {
-                                                div().into_any_element()
-                                            })
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .text_color(rgb(0x666677))
-                                                    .text_xs()
-                                                    .child(SharedString::from(
-                                                        self.model_path
-                                                            .as_deref()
-                                                            .unwrap_or("GGML model file (.bin)"),
-                                                    )),
-                                            ),
+                                            .flex_1()
+                                            .px_3()
+                                            .py_1()
+                                            .rounded_md()
+                                            .border_1()
+                                            .border_color(cx.theme().border)
+                                            .bg(cx.theme().muted.opacity(0.1))
+                                            .text_color(cx.theme().foreground)
+                                            .child(SharedString::from(self.ui_locale.clone())),
                                     ),
+                            )
+                            .child(
+                                v_flex()
+                                    .max_h(px(120.0))
+                                    .overflow_y_scrollbar()
+                                    .border_1()
+                                    .border_color(cx.theme().border)
+                                    .rounded_md()
+                                    .children(locale_items),
                             ),
                     )
-                    // ── Translation Provider ──────────────────
+                    .child(StatusRow::new(
+                        "Dictation Provider",
+                        if self.stt_configured {
+                            "Whisper (local) — loaded"
+                        } else {
+                            "Whisper (local) — no model"
+                        },
+                        self.stt_configured,
+                    ))
                     .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .py_1()
+                        h_flex()
                             .gap_2()
-                            .child(
-                                div()
-                                    .text_color(rgb(0x888899))
-                                    .text_sm()
-                                    .flex_shrink_0()
-                                    .w(px(160.0))
-                                    .child(SharedString::from("Translation Provider")),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .px_2()
-                                    .py_0p5()
-                                    .rounded_md()
-                                    .border_1()
-                                    .border_color(rgb(0x444455))
-                                    .bg(rgb(0x15152A))
-                                    .text_color(if self.translator_configured {
-                                        rgb(0x44CC44)
-                                    } else {
-                                        rgb(0xCC4444)
-                                    })
-                                    .child(SharedString::from(if self.translator_configured {
-                                        "DeepSeek — API key set"
-                                    } else {
-                                        "DeepSeek — no API key"
-                                    })),
-                            ),
-                    )
-                    // ── Action buttons ────────────────────────
-                    .child(div().flex().flex_row().gap_2().pt_2().child(render_button(
-                        dictation_label,
-                        self.is_dictating,
-                        dictation_id,
-                    ))),
-            )
-            // ═══════════ Display Panel ═══════════════════════
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .pt_2()
-                    // ── Translated section ──────────────────
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_color(if error_display.is_some() {
-                                        rgb(0xFF6666)
-                                    } else {
-                                        rgb(0x888888)
-                                    })
-                                    .text_sm()
-                                    .child(SharedString::from("Translated")),
-                            )
-                            .child(
-                                div()
-                                    .px_3()
-                                    .py_2()
-                                    .rounded_md()
-                                    .border_1()
-                                    .border_color(if error_display.is_some() {
-                                        rgb(0x663333)
-                                    } else {
-                                        rgb(0x333355)
-                                    })
-                                    .bg(rgb(0x1A1A2E))
-                                    .text_lg()
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(if error_display.is_some() {
-                                        rgb(0xFF8888)
-                                    } else {
-                                        rgb(0xDDDDDD)
-                                    })
-                                    .min_h(px(48.0))
-                                    .child(if let Some(err) = error_display {
-                                        SharedString::from(format!("\u{26A0} {}", err))
-                                    } else if let Some(text) = &self.translated_text {
-                                        SharedString::from(text.clone())
-                                    } else if let Some(text) = &self.last_successful_translation {
-                                        SharedString::from(text.clone())
-                                    } else {
-                                        SharedString::from("")
-                                    }),
-                            ),
-                    )
-                    // ── OSC status indicator ────────────────
-                    .child(
-                        div()
-                            .text_color(if self.osc_unreachable {
-                                rgb(0xFF8888)
-                            } else {
-                                rgb(0x44AA44)
-                            })
-                            .text_sm()
-                            .child(SharedString::from(if self.osc_unreachable {
-                                "VRChat unreachable — check that VRChat is running"
-                            } else {
-                                "VRChat reachable"
-                            })),
-                    )
-                    // ── Source section ──────────────────────
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_color(rgb(0x666666))
-                                    .text_sm()
-                                    .child(SharedString::from("Source")),
-                            )
+                            .items_center()
                             .child(
                                 div()
                                     .px_3()
                                     .py_1()
                                     .rounded_md()
-                                    .border_1()
-                                    .border_color(rgb(0x333333))
-                                    .bg(rgb(0x151520))
-                                    .text_color(rgb(0x888888))
-                                    .min_h(px(32.0))
-                                    .child(if let Some(text) = &self.source_text {
-                                        SharedString::from(text.clone())
-                                    } else {
-                                        SharedString::from("")
-                                    }),
+                                    .bg(cx.theme().primary)
+                                    .text_color(cx.theme().primary_foreground)
+                                    .cursor_pointer()
+                                    .text_sm()
+                                    .id("browse-model")
+                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                        this.open_model_dialog(window, cx);
+                                    }))
+                                    .child(SharedString::from("Browse Model…")),
+                            )
+                            .child(if self.model_path.is_some() {
+                                div()
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(cx.theme().muted.opacity(0.3))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .cursor_pointer()
+                                    .text_sm()
+                                    .id("clear-model")
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                                        this.model_path = None;
+                                        this.stt_configured = false;
+                                        if let Ok(mut p) = this.pipeline.lock() {
+                                            let new_stt: Box<dyn dictation::SttProvider> =
+                                                Box::new(WhisperProvider::new());
+                                            p.update_stt(new_stt);
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(SharedString::from("Clear"))
+                                    .into_any_element()
+                            } else {
+                                div().into_any_element()
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .text_xs()
+                                    .child(SharedString::from(
+                                        self.model_path
+                                            .as_deref()
+                                            .unwrap_or("GGML model file (.bin)"),
+                                    )),
                             ),
-                    ),
+                    )
+                    .child(StatusRow::new(
+                        "Translation Provider",
+                        if self.translator_configured {
+                            "DeepSeek — API key set"
+                        } else {
+                            "DeepSeek — no API key"
+                        },
+                        self.translator_configured,
+                    ))
+                    .child({
+                        let btn_label = dictation_label.to_string();
+                        let is_running = self.is_dictating;
+                        div()
+                            .w_full()
+                            .px_3()
+                            .py_2()
+                            .mt_1()
+                            .rounded_md()
+                            .text_center()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .bg(if is_running {
+                                cx.theme().danger
+                            } else {
+                                cx.theme().primary
+                            })
+                            .text_color(if is_running {
+                                cx.theme().danger_foreground
+                            } else {
+                                cx.theme().primary_foreground
+                            })
+                            .cursor_pointer()
+                            .id(if is_running { "stop" } else { "start" })
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                                this.is_dictating = !this.is_dictating;
+                                if let Ok(mut p) = this.pipeline.lock() {
+                                    p.set_paused(!this.is_dictating);
+                                }
+                                cx.notify();
+                            }))
+                            .child(SharedString::from(btn_label))
+                    }),
             )
     }
 }
@@ -737,7 +823,11 @@ fn main() {
 
     info!("VR2Chatty starting");
 
-    let tokio_rt = tokio::runtime::Builder::new_current_thread()
+    // Multi-threaded runtime so that `Handle::block_on()` from the audio
+    // pipeline thread can execute async work on a Tokio worker thread without
+    // blocking the main thread (which runs gpui's event loop).
+    let tokio_rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
         .enable_all()
         .build()
         .expect("Failed to create Tokio runtime");
@@ -848,17 +938,20 @@ fn main() {
     info!("Opening VR2Chatty window");
 
     gpui_platform::application().run(move |cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(700.0), px(680.0)), cx);
+        // Initialize gpui-component theme system
+        gpui_component::init(cx);
+
+        let bounds = Bounds::centered(None, size(px(780.0), px(640.0)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..Default::default()
             },
-            |_window, cx| {
+            |window, cx| {
                 let pipeline_ref = Arc::clone(&pipeline);
                 let locales = available_locales.clone();
 
-                cx.new(move |cx| RootView {
+                let view = cx.new(move |cx| RootView {
                     silence_threshold_secs: format!("{:.1}", app_settings.silence_threshold_secs),
                     osc_target: app_settings.osc_target.to_string(),
                     target_language: app_settings.target_language.clone(),
@@ -866,6 +959,7 @@ fn main() {
                     api_key: String::new(),
                     model_path: None,
                     available_locales: locales,
+                    current_page: CurrentPage::Main,
                     focused_field: ActiveField::None,
                     focus_handle: cx.focus_handle(),
                     translated_text: None,
@@ -873,15 +967,24 @@ fn main() {
                     translation_error: None,
                     stt_error: None,
                     osc_unreachable: false,
-                    last_successful_translation: None,
                     pipeline_state: PipelineState::Idle,
                     is_dictating: false,
                     stt_configured: false,
                     translator_configured: false,
+                    history: Vec::new(),
                     pipeline: pipeline_ref,
                     event_rx: Some(event_rx),
                     pending_model_rx: None,
-                })
+                });
+
+                // Start with the pipeline paused — user clicks Start Dictation to begin.
+                {
+                    let mut p = pipeline.lock().expect("pipeline mutex poisoned");
+                    p.set_paused(true);
+                }
+
+                // Wrap in gpui-component Root for theming
+                cx.new(|cx| Root::new(view, window, cx))
             },
         )
         .unwrap();

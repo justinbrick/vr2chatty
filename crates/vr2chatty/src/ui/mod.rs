@@ -1,8 +1,31 @@
-// UI module — gpui views, actions, and app state.
-// Implemented in M6.
+// UI module — gpui-component based views and app state.
 //
-// The main UI rendering lives in main.rs (RootView).
-// This module provides reusable components and action definitions.
+// Provides reusable components:
+// - SettingsPanel: settings form with input fields and action buttons
+// - DisplayPanel: main display area with translation output and history
+// - HistoryList: scrollable list of last 5 dictation → translation entries
 
 pub mod display_panel;
+pub mod history;
 pub mod settings_panel;
+
+pub use display_panel::{DisplayPanel, DisplayPanelProps};
+pub use settings_panel::{ActiveField, StatusRow};
+
+use gpui::SharedString;
+
+/// A single history entry: source (dictation) text → translated text.
+#[derive(Clone, Debug)]
+pub struct HistoryEntryData {
+    pub source: SharedString,
+    pub translated: SharedString,
+}
+
+impl HistoryEntryData {
+    pub fn new(source: impl Into<SharedString>, translated: impl Into<SharedString>) -> Self {
+        Self {
+            source: source.into(),
+            translated: translated.into(),
+        }
+    }
+}

@@ -7,13 +7,19 @@ license = "MIT"
 
 [dependencies]
 # UI framework — GPU-accelerated, cross-platform (Linux + Windows)
-gpui = { git = "https://github.com/zed-industries/zed", rev = "138139f" }
-gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "138139f", features = [
+gpui = { git = "https://github.com/zed-industries/zed" }
+gpui_platform = { git = "https://github.com/zed-industries/zed", features = [
     "wayland",
+    "font-kit",
 ] }
 
+# UI component library — pre-built components (Button, Input, Label, etc.)
+gpui-component = { git = "https://github.com/longbridge/gpui-component" }
+
 # Speech-to-text (local Whisper inference, batch mode, GGML models)
-whisper-rs = "0.16"
+# Vulkan feature enables GPU hardware acceleration via whisper.cpp's GGML_VULKAN backend.
+# Requires Vulkan SDK installed and VULKAN_SDK environment variable set.
+whisper-rs = { version = "0.16", features = ["vulkan"] }
 
 # LLM abstraction; Deepseek chat provider for translation
 llm = { version = "1", features = ["deepseek"] }

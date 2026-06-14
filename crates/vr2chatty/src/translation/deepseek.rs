@@ -36,14 +36,29 @@ pub struct DeepseekProvider {
     client: Option<DeepSeek>,
     /// The API key, held for display purposes (masked in the UI).
     api_key_set: bool,
+    /// The Tokio runtime handle, captured at construction time so
+    /// async API calls work from any thread (e.g., the audio pipeline thread).
+    runtime: Option<Handle>,
 }
 
 impl DeepseekProvider {
     /// Create a new, unconfigured provider.
+    ///
+    /// Captures the current Tokio runtime handle. If called outside a Tokio
+    /// runtime, the handle will be `None` and translation will fail with an
+    /// error.
     pub fn new() -> Self {
+        let runtime = Handle::try_current().ok();
+        if runtime.is_none() {
+            log::warn!(
+                "DeepseekProvider created outside Tokio runtime — \
+                 async API calls will fail"
+            );
+        }
         Self {
             client: None,
             api_key_set: false,
+            runtime,
         }
     }
 
@@ -108,8 +123,8 @@ impl TranslationProvider for DeepseekProvider {
         );
 
         // Bridge from synchronous TranslationProvider::translate to the
-        // async ChatProvider::chat using the current Tokio runtime handle.
-        let handle = Handle::try_current().map_err(|_| {
+        // async ChatProvider::chat using the stored Tokio runtime handle.
+        let handle = self.runtime.as_ref().ok_or_else(|| {
             TranslationError::ApiError(
                 "Tokio runtime not available — cannot make async API call".into(),
             )

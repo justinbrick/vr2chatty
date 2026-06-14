@@ -4,4 +4,6 @@
 pub mod dictation;
 pub mod osc;
 pub mod pipeline;
+pub mod settings;
 pub mod translation;
+pub mod ui;

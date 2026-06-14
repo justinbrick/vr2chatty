@@ -79,6 +79,9 @@ pub struct ChunkedPipeline {
     pending_audio: Vec<f32>,
     /// Target language for translation (e.g., "ja", "ko", "zh").
     target_language: String,
+    /// When true, audio fed to the pipeline is silently dropped.
+    /// Controlled via the UI Start/Stop Dictation button.
+    paused: bool,
 }
 
 impl ChunkedPipeline {
@@ -104,6 +107,7 @@ impl ChunkedPipeline {
             vad_frame_buf: Vec::with_capacity(VAD_FRAME_SIZE * 2),
             pending_audio: Vec::new(),
             target_language: "en".to_string(),
+            paused: false,
         }
     }
 
@@ -114,6 +118,11 @@ impl ChunkedPipeline {
     /// May panic if called without an active Tokio runtime (required by
     /// the async translation backend).
     pub fn feed_audio(&mut self, samples: &[f32]) -> Vec<PipelineEvent> {
+        // If paused, silently discard all audio — no processing, no events.
+        if self.paused {
+            return Vec::new();
+        }
+
         let mut events = Vec::new();
 
         // If we're still finalizing the previous chunk, buffer new audio
@@ -342,6 +351,31 @@ impl ChunkedPipeline {
     pub fn set_target_language(&mut self, lang: &str) {
         self.target_language = lang.to_string();
         info!("Pipeline: target language set to '{}'", lang);
+    }
+
+    /// Pause or resume audio processing.
+    /// When paused, `feed_audio` silently drops all samples and returns no events.
+    pub fn set_paused(&mut self, paused: bool) {
+        if paused && !self.paused {
+            info!("Pipeline paused — audio processing suspended");
+        } else if !paused && self.paused {
+            info!("Pipeline resumed — audio processing active");
+        }
+        self.paused = paused;
+        // Reset VAD state when resuming to avoid processing stale buffered audio
+        if !paused {
+            self.reset_vad();
+            self.audio_buffer.clear();
+            self.pending_audio.clear();
+            self.state = PipelineState::Idle;
+            self.last_speech_time = None;
+            self.speech_start_time = None;
+        }
+    }
+
+    /// Returns whether the pipeline is currently paused.
+    pub fn is_paused(&self) -> bool {
+        self.paused
     }
 
     /// Force-finalize the current audio buffer, bypassing VAD.

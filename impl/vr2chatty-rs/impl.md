@@ -65,27 +65,24 @@ crates/vr2chatty/
 │       ├── en-US.ftl        # Default (English) locale
 │       └── README.md        # Contributor guide for localization
 └── tests/
-    ├── integration/
-    │   └── pipeline.rs
-    └── unit/
-        ├── osc.rs
-        ├── dictation.rs
-        └── translation.rs
+    └── pipeline_integration.rs  # 14 integration tests (mock providers + real OSC)
 ```
 
-Build prerequisites: Rust toolchain (stable), platform audio libraries (ALSA on Linux, WASAPI on Windows).
+Build prerequisites: Rust **nightly** toolchain (pinned via `rust-toolchain.toml`), platform audio libraries (ALSA on Linux, WASAPI on Windows), `cmake` and `libclang-dev` (for `whisper-rs`). See [API Stability & Fallback Revisions](#api-stability--fallback-revisions) for reproducible build pins.
 
 ### Libraries
 
 | Crate | Role | Constraint |
 |---|---|---|
-| `gpui` | GPU-accelerated UI framework | Cross-platform (Linux, Windows); provides windowing, rendering, input handling. Pinned to git revision `138139f`. |
+| `gpui` | GPU-accelerated UI framework | Cross-platform (Linux, Windows); provides windowing, rendering, input handling. Latest git is used by default; **stable fallback: rev `138139f`** (pinned in `Cargo.toml` with `rev = "138139f"`). |
+| `gpui_platform` | Platform backend for gpui | Shared version pin with `gpui`. Latest git by default; **stable fallback: rev `138139f`** (same as `gpui`). Enables `wayland` + `font-kit` features. |
+| `gpui-component` | Pre-built UI component library | Buttons, inputs, labels, theme system, and layout primitives on top of `gpui`. Latest git is used by default; **stable fallback: rev `ca85b55`** (pinned in `Cargo.toml` with `rev = "ca85b55"`). |
 | `whisper-rs` | Local Whisper speech-to-text inference | GGML-format models only; user selects model file via filesystem browser per spec `!group.speech-to-text-provider.interface` |
 | `llm` | LLM abstraction; Deepseek chat provider | Deepseek only for this version; API key entered per session, not persisted |
-| `fluent` / `fluent-rs` | Fluent localization system | `.ftl` files; `fluent-bundle` for runtime, `fluent-resmgr` for resource loading |
+| `fluent` / `fluent-bundle` | Fluent localization system | `.ftl` files; `fluent-bundle` 0.16 uses `FluentArgs` for `format_pattern`; `unic-langid-macros` for the `langid!` macro |
 | `rosc` | OSC 1.0 encoding and UDP transport | Sends to `/chatbox/input`; configurable target address |
 | `cpal` | Cross-platform audio capture | Microphone input as raw PCM samples |
-| `rubato` | Async sample rate converter | Resamples captured audio to 16 kHz mono when the device provides a different rate, before feeding to whisper-rs |
+| `rubato` | Async sample rate converter | Declared dependency; audio resampling currently uses linear interpolation instead (see [Implementation Notes](#implementation-notes)) |
 | `earshot` | Voice activity detection | Delimits speech/silence chunks in the pipeline; replaces simple RMS amplitude thresholding |
 | `tokio` | Async runtime | Required by `llm` and OSC networking; single-threaded runtime sufficient |
 | `log` + `env_logger` | Diagnostic logging | Configurable verbosity per spec `!group.platform-compatibility` diagnostic constraint |
@@ -357,120 +354,63 @@ impl TranslationProvider for DeepseekProvider {
 
 Each locale is a single `.ftl` file in `src/i18n/`. At startup, `Localization::load` reads all `.ftl` files, validates that required keys (defined in `en-US.ftl`) are present in each, and logs warnings for missing keys per spec `!group.localization-bundle.structure`.
 
-## Milestones
+## Implementation Notes
 
-### M1 — Project Scaffolding ✅ (completed 2026-06-13)
+### Audio Resampling
 
-- [x] Initialize Cargo workspace with dependencies in `Cargo.toml`.
-- [x] Create `src/main.rs`: gpui `application().run()` with a window (see notes).
-- [x] Create `src/settings.rs`: `AppSettings` struct with `Default` impl.
-- [x] Create `src/i18n/`: `en-US.ftl` with all UI string keys, `mod.rs` with `Localization` loader, `README.md` contributor guide.
-- [x] `env_logger` initialization with `RUST_LOG` env var support.
-- [x] Stub modules for M2–M6: `audio.rs`, `dictation/`, `translation/`, `osc.rs`, `pipeline.rs`, `ui/`.
+Audio capture resampling uses **linear interpolation** rather than the `rubato` crate. rubato's fixed-chunk-size API requires structured frame-by-frame processing that is difficult to manage across the cpal callback boundary. Linear resampling is adequate for speech-to-text quality requirements. The `rubato` dependency remains declared in `Cargo.toml` for potential future integration.
 
-**Resolved deviations from plan:**
-- Crate versions corrected: `whisper-rs` 0.16, `llm` 1.x, `fluent` 0.17, `fluent-bundle` 0.16, `earshot` 1.1, `rubato` 3.x, `cpal` 0.18, `rosc` 0.11.
-- Added `unic-langid-macros` for the `langid!` macro; removed unused `fluent-resmgr`.
-- `gpui` pinned to git rev `138139f` requires **nightly Rust** (uses `std::hint::cold_path`). Added `rust-toolchain.toml` at workspace root.
-- `gpui` API at this revision uses `application().run(|cx: &mut App|)` + `Render` trait, not the legacy `App::new().run()`.
-- `fluent-bundle` 0.16 uses `FluentArgs` instead of `HashMap` for `format_pattern`, and `FluentBundle::new` instead of `new_concurrent`.
-- System build deps installed: `cmake`, `clang-devel`, `alsa-lib-devel`.
-- Workspace layout: code lives at `crates/vr2chatty/`; `impl/vr2chatty-rs/` contains only `impl.md`.
-- `cargo check` passes (20 expected dead-code warnings from M1 stubs).
+### Translation Provider (`llm` crate)
 
-### M2 — OSC Client ✅ (completed 2026-06-13)
+- The `llm` crate's `ChatRole` enum has only `User` and `Assistant` (no `System`). The system prompt is passed via `DeepSeekConfig.system` at client construction time. The target language instruction is embedded in the user message.
+- `ChatProvider::chat` is async; `TranslationProvider::translate` bridges back to sync via `tokio::runtime::Handle::try_current().block_on()`. The caller must ensure a Tokio runtime is active.
+- The translation system prompt is a fixed constant (`TRANSLATION_SYSTEM_PROMPT`), not user-customizable in v1.
+- The API key field is annotated `#[serde(skip, default)]` — held in memory only, never persisted to disk.
 
-- [x] Implement `src/osc.rs`: `OscClient` with `send_chatbox`, `update_target`.
-- [x] Unit tests for OSC message encoding and empty-string skip behavior.
-- [x] Default target `127.0.0.1:9000`.
+### Pipeline
 
-**Resolved deviations from plan:**
-- `rosc` 0.11 uses `decoder::decode_udp` (returns `(&[u8], OscPacket)`) rather than `decoder::decode`.
-- `OscClient::new` returns `Result<Self, std::io::Error>` because UDP socket binding can fail.
-- The unreachable-address test was replaced with an encoding verification test since UDP `send_to` is connectionless and always succeeds on valid addresses.
+- `earshot`'s neural VAD requires real speech recordings for reliable voice detection; synthetic test signals do not reliably trigger it. A `force_finalize` method is available for testing to bypass VAD while exercising the full STT → translation → OSC pipeline.
+- A `src/lib.rs` exposes public modules (dictation, osc, pipeline, translation) as a library target, enabling integration tests to import from the crate.
+- Max chunk duration: 60 s with automatic force-finalization to prevent unbounded memory growth during continuous speech.
 
-### M3 — Speech-to-Text ✅ (completed 2026-06-13)
+### UI Architecture
 
-- [x] Implement `src/audio.rs`: microphone capture via `cpal`, automatic resampling to 16 kHz mono when the device provides a different native rate.
-- [x] Define `SttProvider` trait in `src/dictation/mod.rs` (already completed in M1).
-- [x] Implement `WhisperProvider` in `src/dictation/whisper.rs`.
-- [x] Model file selection backend (`load_model` accepts a path); gpui `FileDialog` UI integration deferred to M6 (SettingsPanel).
-- [x] Unit tests: resampling correctness (identity, downsample 48k→16k, 44.1k→16k, empty, single sample), WhisperProvider configuration state, model-not-loaded errors, and a conditional integration test that runs full whisper inference when `WHISPER_MODEL_PATH` is set.
-
-**Resolved deviations from plan:**
-- Resampling uses a linear-interpolation approach rather than the `rubato` crate. rubato's fixed-chunk-size API requires structured frame-by-frame processing that is difficult to manage across the cpal callback boundary. Linear resampling is adequate for speech-to-text quality requirements. (rubato may be integrated later if needed.)
-- The `SttProvider` trait was already defined in M1; M3 only added the concrete `WhisperProvider`.
-- The `load_model_and_transcribe` test is conditional on the `WHISPER_MODEL_PATH` environment variable at runtime rather than using `#[ignore]`. When the env var is unset the test returns early (passes trivially); when set, it loads the model and runs full whisper inference on a synthetic sine wave to validate the pipeline doesn't crash.
-- A `.vscode/launch.json` (CodeLLDB) was added to load `.env` automatically during debugging and test runs via the `envFile` property.
-
-### M4 — Translation ✅ (completed 2026-06-13)
-
-- [x] Define `TranslationProvider` trait in `src/translation/mod.rs` (already in M1).
-- [x] Implement `DeepseekProvider` in `src/translation/deepseek.rs`.
-- [x] API key input in settings (`AppSettings::api_key`, `#[serde(skip)]` for non-persistence).
-- [x] Target language selection in settings (`AppSettings::target_language`).
-- [x] Unit tests: unconfigured, clear API key, empty source, configuration toggle, and a conditional integration test via `DEEPSEEK_API_KEY` env var.
-
-**Resolved deviations from plan:**
-- The `llm` crate's `ChatRole` enum has only `User` and `Assistant` (no `System`). The system prompt is instead passed via `DeepSeekConfig.system` at `DeepSeek` client construction time. The target language instruction is embedded in the user message.
-- Enabled `deepseek` feature on the `llm` crate dependency and added `reqwest` 0.12 with `rustls-tls` for the HTTP client.
-- `ChatProvider::chat` is async; `TranslationProvider::translate` remains sync by bridging via `tokio::runtime::Handle::try_current().block_on()`. The caller must ensure a Tokio runtime is active.
-- The `AppSettings::api_key` field is annotated `#[serde(skip, default)]` so it is held in memory only and never persisted to disk, satisfying the security requirement.
-- The translation system prompt is a fixed constant (`TRANSLATION_SYSTEM_PROMPT`), with the target language and source text passed per-request in the user message.
-
-### M5 — Pipeline Integration ✅ (completed 2026-06-13)
-
-- [x] Implement `src/pipeline.rs`: `ChunkedPipeline` with `earshot` voice activity detection.
-- [x] Wire audio capture → pipeline → display → OSC (logging pipeline for now; display integration in M6).
-- [x] Silence threshold setting backend (pipeline `set_silence_threshold` and `AppSettings` plumbing).
-- [x] Handle continuous speech (no-pause) edge case (max chunk duration of 60 s with force-finalization).
-- [x] Handle audio arriving during chunk finalization via `pending_audio` buffer (no data loss).
-- [x] Integration tests: full pipeline with mock providers → translated output → OSC message verification.
-- [x] Unit tests: 12 pipeline tests covering state transitions, STT/translation failure, VAD reset, multi-chunk, silence-only.
-- [x] Integration tests: 7 tests covering OSC delivery, multi-segment, target switching, VAD reset, state lifecycle.
-
-**Resolved deviations from plan:**
-- The UI integration for displaying pipeline events is deferred to M6 (events are logged via `log` crate in the audio-pipeline background thread).
-- `earshot`'s neural VAD requires real speech recordings for reliable voice detection. Synthetic test signals (sine mixtures, noise) do not reliably trigger the VAD. A `force_finalize` method was added to bypass VAD in tests while still exercising the full STT → translation → OSC pipeline.
-- Audio capture now uses `Mutex<Option<Receiver>>` for the chunk channel, with a `take_receiver` method that transfers ownership to the background processing thread.
-- A `src/lib.rs` was added to expose public modules (dictation, osc, pipeline, translation) as a library target, enabling integration tests to import from the crate.
-- The `ChunkedPipeline` gained: `target_language` field with `set_target_language`, `force_finalize`/`set_audio_buffer` test helpers, `silence_duration` getter, `reset_vad`, and `state` accessor.
-- `PipelineEvent` and `PipelineState` derive `Clone`, `Debug`, `PartialEq`, `Eq` for test ergonomics.
-- `OscSendResult` derives `Clone` (needed by `PipelineEvent`).
-- The pipeline handles edge cases: empty audio buffer, STT returning empty transcript, max chunk duration force-finalization, audio arriving during finalization (`pending_audio`).
-
-### M6 — UI ✅ (completed 2026-06-13)
-
-- [x] gpui `SettingsPanel`: provider configuration, API key, silence threshold, OSC target, locale/target language selection.
-- [x] gpui `DisplayPanel`: translated text (top, bold), source text (bottom, muted), error badge.
-- [x] Provider switching UI (dropdowns and status indicators for Whisper/DeepSeek, even though only one option per provider currently).
-- [x] OSC unreachable indicator (live status based on pipeline events).
-- [x] Translation failure indicator with previous text retention.
-- [x] File picker for Whisper model selection (via gpui `PathPromptOptions`).
-- [x] Keyboard input handling for settings fields (Backspace, Enter, Escape).
-- [x] Pipeline→UI event channel for real-time display updates.
-
-**Implementation notes:**
-- The full UI is rendered inline in `RootView::render()` in `main.rs`, with `ui/display_panel.rs` and `ui/settings_panel.rs` kept as lightweight helper modules for future extraction.
-- Text input fields use a focused-field approach: `ActiveField` enum tracks which field has keyboard focus, `on_key_down` captures keystrokes, and `on_click` sets focus. Enter/Escape defocus and apply the field value.
-- The file dialog uses gpui's `prompt_for_paths` with `oneshot::Receiver` polling in the render loop to avoid async lifetime issues.
+- The UI uses a **page-based navigation** model: the `CurrentPage` enum tracks whether the user is on `Main` (display panel + history) or `Settings` (settings form).
+- **Main page**: title bar with pipeline status and a `⚙ Settings` button, followed by the full-width display panel (current translation, OSC status, source text, and scrollable history list).
+- **Settings page**: a `← Back` button returns to the main page; the full settings form scrolls below (silence threshold, OSC target, target language, API key, UI locale, provider status, model file management, and dictation start/stop).
+- Page transitions are driven by `cx.listener` click handlers that set `self.current_page` and call `cx.notify()`.
+- The `poll_events_and_dialogs` helper runs in every render cycle regardless of page, ensuring pipeline events and file dialog results are always processed.
+- Display components live in `ui/display_panel.rs` (current translation, OSC status, source text, history list) and `ui/history.rs` (scrollable last-5-entries list).
+- Text input fields use a focused-field approach: an `ActiveField` enum tracks which field has keyboard focus, `on_key_down` captures keystrokes, and `on_click` sets focus. Enter/Escape defocus and apply the field value.
+- File dialogs use gpui's `prompt_for_paths` with `oneshot::Receiver` polling in the render loop to avoid async lifetime issues.
 - Pipeline events are sent from the audio processing thread via `mpsc::sync_channel` to the UI, polled in `render()` with `try_recv`.
-- The `futures` crate was added as a dependency for `oneshot::Receiver` type used by gpui's file dialog.
 
-### M7 — Testing, Documentation & Polish ✅ (completed 2026-06-13)
+### API Stability & Fallback Revisions
 
-- [x] End-to-end integration tests (14 tests covering: successful flow, STT failure, translation failure, OSC unreachable/dead-port, empty transcripts, empty audio buffers, multi-segment, pending audio, state lifecycle, settings plumb-through, OSC target switching, VAD reset, target language propagation).
-- [x] `README.md` with build instructions for Linux and Windows.
-- [x] Contributor localization guide in `src/i18n/README.md`.
-- [x] Logging at INFO/DEBUG levels for diagnostics (env_logger configured in `main.rs`).
-- [x] Cross-platform CI via GitHub Actions: `ci.yml` (push/PR to main, build + test on Linux + Windows) and `release.yml` (triggered on `v*` tags, builds release binaries for both platforms, publishes to GitHub Releases).
-- [x] `LICENSE` file (MIT).
-- [x] `.gitignore` updated with comprehensive entries.
-- [x] Removed dead `tests/integration/pipeline.rs` (VAD-based tests that don't compile and use unreliable synthetic-signal approach).
+The gpui ecosystem (gpui, gpui-component) is under active development and breaking API changes are
+common. To ensure reproducible builds, the following git revisions are known-good stable fallbacks:
 
-**Resolved deviations from plan:**
-- Added 7 new integration tests (STT failure, translation failure, OSC dead-port handling, empty transcript skip, empty audio buffer, initial state, target language propagation).
-- Two originally-planned tests were adjusted: `osc_unreachable_is_surfaced` was changed to `osc_send_to_dead_port_is_handled` because UDP `send_to` is connectionless on Linux (always succeeds even to dead ports); `empty_transcript_skips_osc_and_translation` was fixed to use a whitespace-returning translator since the pipeline early-returns when STT produces an empty string (no event emitted).
+| Crate | Stable Fallback Rev | Pin in `Cargo.toml` |
+|---|---|---|
+| `gpui` | `138139f` | `gpui = { git = "https://github.com/zed-industries/zed", rev = "138139f" }` |
+| `gpui_platform` | `138139f` | `gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "138139f", features = ["wayland", "font-kit"] }` |
+| `gpui-component` | `ca85b55` | `gpui-component = { git = "https://github.com/longbridge/gpui-component", rev = "ca85b55" }` |
+
+When the default (latest git) dependencies introduce API changes that break the build, pin these
+crates to the fallback revisions above. The `gpui` and `gpui_platform` revisions must always match
+since they share the same repository. Note that `gpui` at `138139f` requires the Rust **nightly**
+toolchain (pinned in `rust-toolchain.toml`).
+
+### Testing
+
+- 14 integration tests in `tests/pipeline_integration.rs`: mock STT/translation providers with a real UDP listener for OSC verification.
+- The `load_model_and_transcribe` test is conditional on the `WHISPER_MODEL_PATH` environment variable (when unset, passes trivially; when set, runs full whisper inference).
+- A `.vscode/launch.json` (CodeLLDB) loads `.env` automatically during debugging and test runs.
+
+### CI/CD
+
+- `.github/workflows/ci.yml`: Runs on push/PR to `main` — build, test, clippy, and rustfmt on both Linux and Windows.
+- `.github/workflows/release.yml`: Triggered on `v*` tags — builds release binaries for Linux and Windows and publishes them as GitHub Release artifacts.
 
 ## Operational Notes
 
@@ -480,11 +420,3 @@ Each locale is a single `.ftl` file in `src/i18n/`. At startup, `Localization::l
 - **Deepseek API key**: Obtained from [platform.deepseek.com](https://platform.deepseek.com). Entered in the settings panel each session; cleared from memory on exit.
 - **OSC target**: Default `127.0.0.1:9000`. VRChat must be running with OSC enabled.
 - **Logging**: Set `RUST_LOG=info` for operational logs; `RUST_LOG=debug` for verbose traces including raw OSC payloads and translation latency.
-
-## Resolved Design Decisions
-
-1. **Audio capture sample rate**: Use `rubato` to automatically resample captured audio to 16 kHz mono when the device provides a different native rate.
-2. **Silence detection**: Use `earshot` for voice activity detection rather than simple RMS amplitude thresholding.
-3. **Whisper inference mode**: Batch inference per chunk (not streaming). Each finalized audio chunk is transcribed in full.
-4. **gpui version pinning**: Pin to git revision `138139f`.
-5. **Translation prompt**: A fixed system prompt is acceptable; the prompt is not user-customizable in v1.
