@@ -44,6 +44,7 @@ jobs:
             libasound2-dev \
             cmake \
             libclang-dev \
+            libfontconfig1-dev \
             libxkbcommon-dev \
             libwayland-dev \
             libx11-dev \
