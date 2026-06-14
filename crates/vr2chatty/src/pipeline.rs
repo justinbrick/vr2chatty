@@ -14,8 +14,9 @@ use std::time::{Duration, Instant};
 /// The VAD frame size expected by earshot (256 samples = 16 ms at 16 kHz).
 const VAD_FRAME_SIZE: usize = 256;
 
-/// Voice activity threshold — scores from earshot above this are considered voice.
-const VAD_VOICE_THRESHOLD: f32 = 0.5;
+/// Default voice activity threshold — scores from earshot above this are
+/// considered voice. Configurable via `set_vad_sensitivity`.
+const DEFAULT_VAD_SENSITIVITY: f32 = 0.5;
 
 /// Maximum continuous chunk duration before force-finalization.
 /// Prevents unbounded memory growth during continuous speech without pauses.
@@ -82,6 +83,8 @@ pub struct ChunkedPipeline {
     /// When true, audio fed to the pipeline is silently dropped.
     /// Controlled via the UI Start/Stop Dictation button.
     paused: bool,
+    /// Configurable VAD sensitivity threshold (0.0–1.0). Lower = more sensitive.
+    vad_sensitivity: f32,
 }
 
 impl ChunkedPipeline {
@@ -108,6 +111,7 @@ impl ChunkedPipeline {
             pending_audio: Vec::new(),
             target_language: "en".to_string(),
             paused: false,
+            vad_sensitivity: DEFAULT_VAD_SENSITIVITY,
         }
     }
 
@@ -140,7 +144,7 @@ impl ChunkedPipeline {
             let frame: Vec<f32> = self.vad_frame_buf.drain(..VAD_FRAME_SIZE).collect();
             let vad_score = self.vad.predict_f32(&frame);
 
-            let is_voice = vad_score > VAD_VOICE_THRESHOLD;
+            let is_voice = vad_score > self.vad_sensitivity;
 
             debug!("VAD score: {vad_score:.3} — voice: {is_voice}");
 
@@ -287,7 +291,9 @@ impl ChunkedPipeline {
         info!("Pipeline: translation = \"{}\"", translated);
 
         // ── Step 3: OSC Send ───────────────────────────────────────
-        let osc_result = self.osc.send_chatbox(&translated);
+        // Combine translated text on top, source text on the line below.
+        let combined = format!("{}\n{}", translated, transcript);
+        let osc_result = self.osc.send_chatbox(&combined);
 
         debug!("Pipeline: OSC result = {:?}", osc_result);
 
@@ -376,6 +382,23 @@ impl ChunkedPipeline {
     /// Returns whether the pipeline is currently paused.
     pub fn is_paused(&self) -> bool {
         self.paused
+    }
+
+    /// Set the VAD sensitivity threshold (0.0–1.0).
+    /// Lower values make the VAD more sensitive (easier to trigger voice detection);
+    /// higher values require stronger speech signal.
+    /// The value is clamped to `[0.0, 1.0]`.
+    pub fn set_vad_sensitivity(&mut self, sensitivity: f32) {
+        self.vad_sensitivity = sensitivity.clamp(0.0, 1.0);
+        info!(
+            "Pipeline: VAD sensitivity set to {:.2}",
+            self.vad_sensitivity
+        );
+    }
+
+    /// Return the current VAD sensitivity.
+    pub fn vad_sensitivity(&self) -> f32 {
+        self.vad_sensitivity
     }
 
     /// Force-finalize the current audio buffer, bypassing VAD.

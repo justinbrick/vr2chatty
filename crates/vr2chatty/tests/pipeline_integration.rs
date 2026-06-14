@@ -201,12 +201,21 @@ fn full_pipeline_voice_to_osc() {
     match packet {
         rosc::OscPacket::Message(msg) => {
             assert_eq!(msg.addr, "/chatbox/input");
-            assert_eq!(msg.args.len(), 1, "expected one string argument");
-            let expected_osc_text = format!("[TL] {expected_transcript}");
+            assert_eq!(
+                msg.args.len(),
+                2,
+                "expected one string argument and one boolean argument"
+            );
+            let expected_osc_text = format!("[TL] {expected_transcript}\n{expected_transcript}");
             assert_eq!(
                 msg.args[0],
                 rosc::OscType::String(expected_osc_text),
-                "OSC message should contain translated text"
+                "OSC message should contain translated text and source text separated by newline"
+            );
+            assert_eq!(
+                msg.args[1],
+                rosc::OscType::Bool(true),
+                "OSC message should contain boolean argument"
             );
         }
         _ => panic!("expected an OscMessage"),
@@ -526,14 +535,15 @@ fn pipeline_starts_in_idle_state() {
     assert_eq!(*pipeline.state(), PipelineState::Idle);
 }
 
-/// Verify the skip behavior: when translation produces an empty/whitespace
-/// result, OSC send is skipped and surfaced in the ChunkFinalized event.
+/// Verify the behavior when translation produces an empty/whitespace
+/// result: the combined message still includes the source text below,
+/// so OSC send is NOT skipped (source is non-empty).
 #[test]
-fn empty_transcript_skips_osc_and_translation() {
+fn whitespace_translation_still_sends_source() {
     let listener = UdpSocket::bind("127.0.0.1:0").expect("failed to bind listener");
     let listener_addr = listener.local_addr().unwrap();
 
-    // Translator that returns only whitespace → OSC send will skip.
+    // Translator that returns only whitespace.
     struct WhitespaceTranslator;
     impl TranslationProvider for WhitespaceTranslator {
         fn translate(&self, _source: &str, _target_lang: &str) -> Result<String, TranslationError> {
@@ -557,29 +567,38 @@ fn empty_transcript_skips_osc_and_translation() {
     let mut events = Vec::new();
     pipeline.force_finalize(&mut events);
 
-    // Should get a ChunkFinalized with Skipped OSC result.
-    let has_skipped = events.iter().any(|e| {
+    // Should get a ChunkFinalized with Delivered OSC result (source text
+    // is non-empty, so the combined message is not skipped).
+    let has_delivered = events.iter().any(|e| {
         matches!(
             e,
             PipelineEvent::ChunkFinalized {
-                osc_result: OscSendResult::Skipped,
+                osc_result: OscSendResult::Delivered,
                 ..
             }
         )
     });
     assert!(
-        has_skipped,
-        "whitespace-only translation should produce Skipped OSC result"
+        has_delivered,
+        "should deliver OSC with source text even when translation is whitespace"
     );
 
-    // The UDP listener should NOT receive anything (skipped).
+    // The UDP listener SHOULD receive the source text.
     let mut buf = [0u8; 2048];
-    listener.set_nonblocking(true).expect("set_nonblocking");
-    let result = listener.recv_from(&mut buf);
-    assert!(
-        result.is_err(),
-        "listener should not receive OSC when send is skipped"
-    );
+    let (n, _src) = listener.recv_from(&mut buf).expect("listener should receive OSC");
+    let (remaining, packet) = rosc::decoder::decode_udp(&buf[..n]).expect("failed to decode OSC");
+    assert!(remaining.is_empty());
+    match packet {
+        rosc::OscPacket::Message(msg) => {
+            assert_eq!(msg.addr, "/chatbox/input");
+            // Combined: whitespace-only translation + newline + source.
+            // send_chatbox trims leading/trailing whitespace, so the leading
+            // spaces and newline are stripped, leaving only the source text.
+            let expected_osc_text = "some speech";
+            assert_eq!(msg.args[0], rosc::OscType::String(expected_osc_text.to_string()));
+        }
+        _ => panic!("expected an OscMessage"),
+    }
 }
 
 /// Verify that setting the target language takes effect in translation.
@@ -639,5 +658,194 @@ fn target_language_is_passed_to_translator() {
         *last_lang.lock().unwrap(),
         Some("ja".to_string()),
         "translator should have received target language 'ja'"
+    );
+}
+
+// ── Milestone 4: Encryption & Persistence tests ───────────────────────────
+
+/// Verify that encryption round-trips correctly through the settings layer.
+#[test]
+fn encrypt_decrypt_secrets_via_settings() {
+    use vr2chatty::encryption;
+    use vr2chatty::settings::SecretsVault;
+
+    let vault = SecretsVault {
+        magic: encryption::MAGIC_STRING.to_string(),
+        api_key: "sk-integration-test-key".to_string(),
+    };
+
+    let password = "integration-test-pw";
+    let ciphertext =
+        encryption::encrypt_secrets(&vault, password).expect("encryption should succeed");
+    let decrypted =
+        encryption::decrypt_secrets(&ciphertext, password).expect("decryption should succeed");
+
+    assert_eq!(decrypted.api_key, "sk-integration-test-key");
+    assert_eq!(decrypted.magic, encryption::MAGIC_STRING);
+}
+
+/// Verify wrong password is rejected.
+#[test]
+fn wrong_password_rejected_integration() {
+    use vr2chatty::encryption;
+    use vr2chatty::settings::SecretsVault;
+
+    let vault = SecretsVault {
+        magic: encryption::MAGIC_STRING.to_string(),
+        api_key: "sk-test".to_string(),
+    };
+
+    let ciphertext = encryption::encrypt_secrets(&vault, "correct-pw").unwrap();
+    let result = encryption::decrypt_secrets(&ciphertext, "wrong-pw");
+    assert!(
+        matches!(result, Err(encryption::EncryptionError::WrongPassword)),
+        "wrong password should be rejected"
+    );
+}
+
+/// Verify password change works.
+#[test]
+fn change_password_integration() {
+    use vr2chatty::encryption;
+    use vr2chatty::settings::SecretsVault;
+
+    let vault = SecretsVault {
+        magic: encryption::MAGIC_STRING.to_string(),
+        api_key: "sk-change-pw-test".to_string(),
+    };
+
+    let old_pw = "old-password-123";
+    let new_pw = "new-password-456";
+    let old_cipher = encryption::encrypt_secrets(&vault, old_pw).unwrap();
+    let new_cipher = encryption::change_password(&old_cipher, old_pw, new_pw).unwrap();
+
+    // Old password should fail on new ciphertext.
+    assert!(matches!(
+        encryption::decrypt_secrets(&new_cipher, old_pw),
+        Err(encryption::EncryptionError::WrongPassword)
+    ));
+
+    // New password should work.
+    let decrypted = encryption::decrypt_secrets(&new_cipher, new_pw).unwrap();
+    assert_eq!(decrypted.api_key, "sk-change-pw-test");
+}
+
+/// Verify settings persistence: write to temp file, read back, compare.
+#[test]
+fn settings_persistence_roundtrip() {
+    use vr2chatty::settings::SettingsFile;
+
+    let mut sf = SettingsFile::default();
+    sf.silence_threshold_secs = 2.0;
+    sf.vad_sensitivity = 0.75;
+    sf.target_language = "ja".to_string();
+
+    let json = serde_json::to_string_pretty(&sf).unwrap();
+    let tmp = std::env::temp_dir().join("vr2chatty_integration_test_settings.json");
+    std::fs::write(&tmp, &json).unwrap();
+
+    let loaded: SettingsFile =
+        serde_json::from_str(&std::fs::read_to_string(&tmp).unwrap()).unwrap();
+
+    assert_eq!(loaded.silence_threshold_secs, 2.0);
+    assert_eq!(loaded.vad_sensitivity, 0.75);
+    assert_eq!(loaded.target_language, "ja");
+
+    let _ = std::fs::remove_file(&tmp);
+}
+
+/// Verify settings file with encrypted_secrets roundtrips properly.
+#[test]
+fn settings_file_with_encrypted_secrets_roundtrip() {
+    use vr2chatty::settings::SettingsFile;
+
+    let mut sf = SettingsFile::default();
+    sf.encrypted_secrets = Some("dGVzdC1jaXBoZXJ0ZXh0".to_string());
+
+    let json = serde_json::to_string_pretty(&sf).unwrap();
+    let parsed: SettingsFile = serde_json::from_str(&json).unwrap();
+
+    assert_eq!(parsed.encrypted_secrets, sf.encrypted_secrets);
+    assert_eq!(parsed.vad_sensitivity, 0.5);
+}
+
+/// Verify VAD sensitivity is configurable and takes effect.
+#[test]
+fn vad_sensitivity_is_configurable() {
+    let addr = std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 9000);
+    let mut pipeline = make_pipeline("test", addr);
+
+    // Default should be 0.5.
+    assert!((pipeline.vad_sensitivity() - 0.5).abs() < f32::EPSILON);
+
+    // Set to a different value.
+    pipeline.set_vad_sensitivity(0.8);
+    assert!((pipeline.vad_sensitivity() - 0.8).abs() < f32::EPSILON);
+
+    // Clamp to valid range.
+    pipeline.set_vad_sensitivity(-0.5);
+    assert!((pipeline.vad_sensitivity() - 0.0).abs() < f32::EPSILON);
+
+    pipeline.set_vad_sensitivity(1.5);
+    assert!((pipeline.vad_sensitivity() - 1.0).abs() < f32::EPSILON);
+}
+
+/// Verify that feed_audio respects VAD sensitivity changes.
+/// With very high sensitivity (1.0), even voice-like signals should be
+/// classified as silence, producing no state changes to Listening.
+#[test]
+fn high_vad_sensitivity_suppresses_detection() {
+    let addr = std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 9000);
+    let mut pipeline = make_pipeline("test", addr);
+
+    // Set VAD sensitivity to maximum — should almost never detect voice.
+    pipeline.set_vad_sensitivity(0.99);
+
+    // Feed voice-like signal.
+    let events = pipeline.feed_audio(&voice_signal(16000));
+
+    // Should NOT transition to Listening (no voice detection).
+    let went_listening = events.iter().any(|e| {
+        matches!(
+            e,
+            PipelineEvent::StateChanged {
+                state: PipelineState::Listening,
+            }
+        )
+    });
+    assert!(
+        !went_listening,
+        "high VAD sensitivity should suppress voice detection"
+    );
+}
+
+/// Verify that with low VAD sensitivity (0.0), even slight signals trigger
+/// voice detection.
+#[test]
+fn low_vad_sensitivity_increases_detection() {
+    let addr = std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 9000);
+    let mut pipeline = make_pipeline("test", addr);
+
+    // Set VAD sensitivity to 0.0 — should detect almost anything.
+    pipeline.set_vad_sensitivity(0.0);
+
+    // Feed voice-like signal.
+    let events = pipeline.feed_audio(&voice_signal(16000));
+
+    // With sensitivity 0.0, should transition to Listening.
+    let went_listening = events.iter().any(|e| {
+        matches!(
+            e,
+            PipelineEvent::StateChanged {
+                state: PipelineState::Listening,
+            }
+        )
+    });
+    // Note: earshot is neural-based, so this is probabilistic. At 0.0
+    // threshold, voice-like signals almost always trigger detection.
+    // If this fails occasionally, it's a signal quality issue, not a bug.
+    assert!(
+        went_listening,
+        "low VAD sensitivity should allow voice detection"
     );
 }

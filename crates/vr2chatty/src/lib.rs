@@ -2,6 +2,7 @@
 // The main binary lives in main.rs alongside this library crate.
 
 pub mod dictation;
+pub mod encryption;
 pub mod osc;
 pub mod pipeline;
 pub mod settings;

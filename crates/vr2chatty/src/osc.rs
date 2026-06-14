@@ -50,7 +50,7 @@ impl OscClient {
 
         let message = OscPacket::Message(OscMessage {
             addr: "/chatbox/input".to_string(),
-            args: vec![OscType::String(trimmed.to_string())],
+            args: vec![OscType::String(trimmed.to_string()), OscType::Bool(true)],
         });
 
         let buf = match encoder::encode(&message) {
@@ -128,11 +128,20 @@ mod tests {
         match packet {
             OscPacket::Message(msg) => {
                 assert_eq!(msg.addr, "/chatbox/input");
-                assert_eq!(msg.args.len(), 1, "expected exactly one string argument");
+                assert_eq!(
+                    msg.args.len(),
+                    2,
+                    "expected exactly one string argument and one boolean argument"
+                );
                 assert_eq!(
                     msg.args[0],
                     OscType::String("Testing 1 2 3".to_string()),
                     "OSC argument should match the input text"
+                );
+                assert_eq!(
+                    msg.args[1],
+                    OscType::Bool(true),
+                    "OSC argument should match the input boolean"
                 );
             }
             _ => panic!("expected an OscMessage"),
@@ -175,8 +184,13 @@ mod tests {
         match packet {
             OscPacket::Message(msg) => {
                 assert_eq!(msg.addr, "/chatbox/input");
-                assert_eq!(msg.args.len(), 1);
+                assert_eq!(
+                    msg.args.len(),
+                    2,
+                    "expected exactly one string argument and one boolean argument"
+                );
                 assert_eq!(msg.args[0], OscType::String("Hello VRChat".to_string()));
+                assert_eq!(msg.args[1], OscType::Bool(true));
             }
             _ => panic!("expected an OscMessage, got a bundle"),
         }
@@ -205,6 +219,7 @@ mod tests {
         match packet {
             OscPacket::Message(msg) => {
                 assert_eq!(msg.args[0], OscType::String("Hello".to_string()));
+                assert_eq!(msg.args[1], OscType::Bool(true));
             }
             _ => panic!("expected an OscMessage"),
         }

@@ -1,7 +1,7 @@
 ---
 name: vr2chatty
 title: VR2Chatty — AI-Powered Speech-to-Text Translation for VRChat
-description: A desktop application for Linux and Windows that uses AI-powered speech-to-text dictation, machine translation, and the VRChat OSC protocol to send translated text into VRChat's text box, with the translated text displayed above the source text.
+description: A desktop application for Linux and Windows that uses AI-powered speech-to-text dictation, machine translation, and the VRChat OSC protocol to send translated text into VRChat's text box, with the translated text displayed above the source text. Settings are persisted to disk with password-based encryption for secrets.
 tags:
 - vrchat
 - osc
@@ -9,7 +9,9 @@ tags:
 - translation
 - desktop
 - ai
-version: 1.0.0
+- settings
+- encryption
+version: 1.1.0
 dependencies: []
 requires_implementation: null
 ---
@@ -62,6 +64,11 @@ The application captures the user's spoken words and converts them to written te
 - The application MUST require the user to configure a speech-to-text provider before dictation can begin; the application is NOT REQUIRED to ship with a built-in provider.
 - If the application supports local inference for dictation, it MUST allow the user to select a speech-to-text model from their local filesystem. Supported model formats and model types are implementation-defined.
 
+!group.speech-to-text.vad:
+- The application MUST use a voice activity detection mechanism to distinguish speech from silence in the audio input stream.
+- The application MUST allow the user to configure the VAD sensitivity via the audio sensitivity threshold described in `Concept: Audio Sensitivity Threshold`.
+- The application SHOULD use an adaptive or configurable VAD implementation that accommodates varying microphone levels and background noise conditions.
+
 ### Concept: Translation
 
 After dictation produces source text, the application translates that text into a user-selected target language using one or more AI-powered translation providers.
@@ -85,6 +92,20 @@ The application uses chunked processing: it buffers dictated speech and waits fo
 - The application SHOULD use a reasonable default silence threshold (e.g., 1.5 seconds).
 - If the user speaks continuously without pausing longer than the silence threshold, the application buffers the entire utterance as a single chunk and SHOULD handle this without data loss or corruption.
 
+### Concept: Audio Sensitivity Threshold
+
+The application uses voice activity detection (VAD) to classify audio frames as speech or silence. The sensitivity of this classification is governed by a configurable threshold that the user can adjust to suit their microphone, ambient noise environment, and speaking style.
+
+!group.audio-sensitivity-threshold.configuration:
+- The application MUST expose a user-facing audio sensitivity setting that controls how aggressively the VAD classifier distinguishes speech from silence.
+- The audio sensitivity setting MUST accept a numeric value within an implementation-defined range (e.g., 0.0–1.0 or a decibel level).
+- The application SHOULD provide a reasonable default sensitivity value that works for typical desktop microphones in quiet environments.
+- The application SHOULD provide real-time visual feedback (e.g., a level meter or indicator) so the user can calibrate the sensitivity threshold against their current audio input.
+
+!group.audio-sensitivity-threshold.relationship:
+- The audio sensitivity threshold is independent of the silence threshold defined in `Concept: Send Delay`. The sensitivity threshold determines *whether* audio is speech; the silence threshold determines *when* a speech chunk is finalized.
+- Changing the audio sensitivity threshold MUST take effect immediately for subsequent audio frames; in-flight chunks SHOULD NOT be affected.
+
 ### Concept: Text Display
 
 The application displays both the translated text and the original source text in its user interface.
@@ -106,6 +127,70 @@ The application provides a mechanism for contributors to translate the user inte
 - The application MUST allow the user to select their preferred UI locale at runtime.
 - The application SHOULD fall back to a default locale (English) when a requested locale has missing translations.
 - The application MUST document the chosen localization format and the process for contributors to add a new locale.
+
+### Concept: Settings Persistence
+
+The application persists user-configurable settings to disk so that preferences survive application restarts. Settings are stored in a single JSON file in the user's home directory.
+
+!group.settings-persistence.location:
+- The application MUST store settings in the file `~/.vr2chatty/settings.json`.
+- The application MUST create the `~/.vr2chatty/` directory if it does not exist.
+- The application MUST use the JSON format for the settings file.
+- On Unix systems, the application MUST create `settings.json` with file permissions that restrict read and write access to the file owner only (e.g., `0600`).
+- The application MUST read settings from this file on startup.
+- The application MUST write settings to this file whenever the user modifies a setting through the UI.
+
+!group.settings-persistence.defaults:
+- If the settings file does not exist on startup, the application MUST create it with default values for all non-secret settings.
+- If the settings file exists but a key is missing, the application MUST use the default value for that key and SHOULD write the full set of keys back to disk.
+- If the settings file is unreadable or contains invalid JSON, the application MUST log a warning, fall back to default values for all settings, and MUST NOT overwrite the corrupted file without user confirmation.
+
+!group.settings-persistence.secrets:
+- Settings fields that contain secrets (e.g., API keys, tokens) MUST be encrypted before being written to disk, in accordance with `Concept: Secret Encryption`.
+- Non-secret settings (e.g., silence threshold, OSC target, language preferences) MUST be stored in plaintext within the same JSON file.
+
+### Concept: Secret Encryption
+
+Settings fields classified as secrets (e.g., API keys, authentication tokens) are encrypted before being persisted to disk. The user provides a password on application startup that is used to derive the encryption key. The password itself is never persisted.
+
+!group.secret-encryption.password-prompt:
+- On every application startup, the application MUST prompt the user to enter their encryption password, regardless of whether encrypted secrets currently exist in the settings file.
+- On first run (no password has ever been set), the application MUST prompt the user to create a new password.
+- The application MUST NOT persist the password to disk, logs, or any other storage medium.
+- The application MUST keep the password (or derived key) in memory only for the duration of the session.
+- The application MUST NOT display the password as the user types it.
+- If the application is started in a non-interactive environment where a password prompt cannot be displayed, the application MUST exit immediately with a clear error message on stderr.
+
+!group.secret-encryption.verification:
+- The application MUST store a known, fixed magic string encrypted alongside the secrets, using the same password-derived key.
+- The magic string value is implementation-defined and MAY be hardcoded in the application source.
+- After the user enters their password, the application MUST attempt to decrypt the magic string.
+- If the decrypted magic string matches the expected known value, the password is considered correct and the application proceeds to decrypt the remaining secrets.
+- If the decrypted magic string does NOT match, the application MUST inform the user that the password is incorrect.
+
+!group.secret-encryption.failure-recovery:
+- When password verification fails, the application MUST offer the user two options:
+  1. Re-enter the password (return to the password prompt).
+  2. Clear all encrypted secrets, resetting them to empty/unset values.
+- If the user chooses to clear secrets, the application MUST remove all encrypted fields from the settings file and MUST proceed with default/empty secret values for the session.
+- Clearing secrets MUST NOT affect non-secret settings.
+
+!group.secret-encryption.password-change:
+- The application MUST provide a "Change Password" option accessible from the settings UI.
+- When the user initiates a password change, the application MUST:
+  1. Prompt for the current password and verify it against the stored magic string.
+  2. Prompt for the new password (with confirmation).
+  3. Decrypt all secrets with the old password-derived key.
+  4. Re-encrypt all secrets and the magic string with the new password-derived key.
+  5. Persist the re-encrypted values to the settings file.
+- If the current password verification fails, the application MUST abort the password change and MUST NOT modify any encrypted data.
+
+!group.secret-encryption.algorithm:
+- The encryption algorithm used is implementation-defined.
+- The implementation SHOULD use a secure, modern encryption scheme.
+- The implementation is RECOMMENDED to use post-quantum-safe algorithms where feasible.
+- The implementation MUST use a key derivation function (KDF) to derive the encryption key from the user's password; the raw password MUST NOT be used directly as an encryption key.
+- The implementation MUST use an authenticated encryption mode (e.g., AES-GCM, ChaCha20-Poly1305) that provides both confidentiality and integrity.
 
 ## Key Entities
 
@@ -159,7 +244,7 @@ A Localization Bundle is a collection of locale-specific UI string mappings that
 
 The intended operational workflow is as follows:
 
-1. The user configures a speech-to-text provider, a translation provider, a target language, and (optionally) a UI locale. The user may change providers at any time mid-session.
+1. On startup, the application prompts the user for their encryption password. Saved settings are loaded from `~/.vr2chatty/settings.json`, any encrypted secrets are decrypted using the password, and all settings are applied automatically. The user may then configure a speech-to-text provider, a translation provider, a target language, and (optionally) a UI locale — or rely on previously persisted values. The user may change providers or settings at any time mid-session; changes are persisted immediately to disk.
 2. The user speaks, and the active speech-to-text provider converts the audio to source text in real time, buffering the transcript.
 3. When the user pauses for longer than the configured silence threshold (see **Concept: Send Delay**), the buffered speech is treated as a complete chunk.
 4. The active translation provider translates the completed chunk of source text into the target language.

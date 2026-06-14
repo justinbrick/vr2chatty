@@ -10,7 +10,12 @@ use llm::{
     chat::{ChatMessage, ChatProvider},
 };
 use log::{debug, info};
+use std::time::Duration;
 use tokio::runtime::Handle;
+
+/// Maximum time allowed for a single translation API request.
+/// If the async call takes longer than this, the task is killed.
+const TRANSLATION_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// System prompt used for all translation requests.
 /// This is set once when the API key is configured and never changes.
@@ -81,7 +86,7 @@ impl DeepseekProvider {
             Some("deepseek-chat".into()),
             Some(4096), // max_tokens — generous for translation output
             Some(0.3),  // temperature — low for deterministic translations
-            Some(30),   // 30-second timeout
+            Some(TRANSLATION_TIMEOUT.as_secs() as u64), // timeout
             Some(TRANSLATION_SYSTEM_PROMPT.into()), // fixed system prompt
         );
 
@@ -130,27 +135,40 @@ impl TranslationProvider for DeepseekProvider {
             )
         })?;
 
-        let response = handle
-            .block_on(async { client.chat(&messages).await })
-            .map_err(|e| {
+        let response = handle.block_on(async {
+            tokio::time::timeout(TRANSLATION_TIMEOUT, client.chat(&messages)).await
+        });
+
+        // Unwrap the two-layer Result: outer is the timeout, inner is the API call.
+        let response = match response {
+            Ok(Ok(resp)) => resp,
+            Ok(Err(e)) => {
                 let msg = e.to_string();
-                if msg.contains("Auth")
-                    || msg.contains("auth")
-                    || msg.contains("401")
-                    || msg.contains("403")
-                {
-                    TranslationError::ApiError(
-                        "Authentication failed — check your DeepSeek API key".into(),
-                    )
-                } else if msg.contains("timeout")
-                    || msg.contains("Timeout")
-                    || msg.contains("timed out")
-                {
-                    TranslationError::NetworkError("DeepSeek API request timed out".into())
-                } else {
-                    TranslationError::ApiError(format!("DeepSeek API error: {msg}"))
-                }
-            })?;
+                return Err(
+                    if msg.contains("Auth")
+                        || msg.contains("auth")
+                        || msg.contains("401")
+                        || msg.contains("403")
+                    {
+                        TranslationError::ApiError(
+                            "Authentication failed — check your DeepSeek API key".into(),
+                        )
+                    } else if msg.contains("timeout")
+                        || msg.contains("Timeout")
+                        || msg.contains("timed out")
+                    {
+                        TranslationError::NetworkError("DeepSeek API request timed out".into())
+                    } else {
+                        TranslationError::ApiError(format!("DeepSeek API error: {msg}"))
+                    },
+                );
+            }
+            Err(_elapsed) => {
+                return Err(TranslationError::NetworkError(
+                    "Translation request timed out after 30 seconds".into(),
+                ));
+            }
+        };
 
         let translated = response.text().ok_or_else(|| {
             TranslationError::ApiError("DeepSeek returned an empty response".into())

@@ -1,7 +1,7 @@
 ---
 name: vr2chatty-rs
 title: VR2Chatty Rust Implementation
-description: A Rust desktop application using gpui for UI, whisper-rs for speech-to-text dictation, the llm crate (Deepseek provider) for translation, fluent-rs for localization, and raw OSC encoding for VRChat chatbox integration.
+description: A Rust desktop application using gpui for UI, whisper-rs for speech-to-text dictation, the llm crate (Deepseek provider) for translation, fluent-rs for localization, age for secret encryption, and raw OSC encoding for VRChat chatbox integration.
 tags:
 - rust
 - gpui
@@ -10,7 +10,9 @@ tags:
 - osc
 - desktop
 - fluent
-version: 0.1.0
+- encryption
+- age
+version: 0.2.0
 spec: ../../spec/vr2chatty/spec.md
 location: ../../crates/vr2chatty
 references: []
@@ -45,8 +47,9 @@ The implementation lives at `crates/vr2chatty/` in the workspace root as a stand
 crates/vr2chatty/
 ├── Cargo.toml
 ├── src/
-│   ├── main.rs              # Entry point, gpui app initialization
+│   ├── main.rs              # Entry point, gpui app initialization, password prompt
 │   ├── audio.rs             # Microphone capture (cpal) + resampling to 16 kHz mono
+│   ├── encryption.rs        # Password-based secret encryption (age: scrypt + ChaCha20-Poly1305)
 │   ├── dictation/
 │   │   ├── mod.rs           # SttProvider trait
 │   │   └── whisper.rs       # WhisperProvider implementation
@@ -54,18 +57,20 @@ crates/vr2chatty/
 │   │   ├── mod.rs           # TranslationProvider trait
 │   │   └── deepseek.rs      # DeepseekProvider implementation
 │   ├── osc.rs               # OSC client (rosc)
-│   ├── pipeline.rs          # Chunked pipeline orchestrator
-│   ├── settings.rs          # Application settings
+│   ├── pipeline.rs          # Chunked pipeline orchestrator (configurable VAD sensitivity)
+│   ├── settings.rs          # Application settings, persistence, debounced writes
 │   ├── ui/
 │   │   ├── mod.rs           # gpui views, actions, app state
 │   │   ├── settings_panel.rs
-│   │   └── display_panel.rs
+│   │   ├── display_panel.rs
+│   │   ├── history.rs
+│   │   └── password_input.rs # Masked password input component
 │   └── i18n/
 │       ├── mod.rs           # Fluent loader
 │       ├── en-US.ftl        # Default (English) locale
 │       └── README.md        # Contributor guide for localization
 └── tests/
-    └── pipeline_integration.rs  # 14 integration tests (mock providers + real OSC)
+    └── pipeline_integration.rs  # 22 integration tests (mock providers + real OSC + encryption)
 ```
 
 Build prerequisites: Rust **nightly** toolchain (pinned via `rust-toolchain.toml`), platform audio libraries (ALSA on Linux, WASAPI on Windows), `cmake` and `libclang-dev` (for `whisper-rs`). See [API Stability & Fallback Revisions](#api-stability--fallback-revisions) for reproducible build pins.
@@ -87,8 +92,122 @@ Build prerequisites: Rust **nightly** toolchain (pinned via `rust-toolchain.toml
 | `tokio` | Async runtime | Required by `llm` and OSC networking; single-threaded runtime sufficient |
 | `log` + `env_logger` | Diagnostic logging | Configurable verbosity per spec `!group.platform-compatibility` diagnostic constraint |
 | `serde` + `serde_json` | Settings serialization | Silence threshold, OSC target, target language, locale preference |
+| `dirs` | Cross-platform home directory resolution | Resolves `~/.vr2chatty/settings.json` path |
+| `age` | Password-based encryption (scrypt KDF + ChaCha20-Poly1305 AEAD) | Encrypts secret fields (API keys) on disk; password prompt on every startup |
+| `base64` | Base64 encoding/decoding | Encodes age ciphertext for JSON-safe storage in settings file |
 
 ## Concept & Entity Breakdown
+
+### Concept: [Settings Persistence](../spec/vr2chatty/spec.md#concept-settings-persistence)
+
+Settings are persisted to `~/.vr2chatty/settings.json` as a single JSON file. The `SettingsFile` struct represents the on-disk format; `AppSettings` is the in-memory runtime representation with decrypted secrets.
+
+- **Location**: `~/.vr2chatty/settings.json` (resolved via `dirs::home_dir()`).
+- **Default-fill**: Missing file, missing keys, or corrupt JSON → defaults applied without error.
+- **Atomic write**: Write to `.tmp` → `fsync` → `rename` → `chmod 0600` (Unix).
+- **Debounced writes**: Changes are batched with a 500ms debounce timer to avoid excessive I/O during rapid edits (e.g., slider drag). On application exit, any pending write is flushed immediately.
+- **Permission**: Unix file permissions set to `0600` (owner read/write only); directory set to `0700`.
+
+#### API Signatures
+
+```rust
+// src/settings.rs
+pub struct SettingsFile {
+    pub silence_threshold_secs: f64,
+    pub vad_sensitivity: f32,
+    pub osc_target: SocketAddr,
+    pub target_language: String,
+    pub ui_locale: String,
+    pub log_level: LevelFilter,
+    pub encrypted_secrets: Option<String>,  // base64 age ciphertext or None
+}
+
+impl SettingsFile {
+    pub fn path() -> PathBuf;
+    pub fn load() -> Self;
+    pub fn save(&self) -> Result<(), std::io::Error>;
+    pub fn from_app_settings(settings: &AppSettings, encrypted_secrets: Option<String>) -> Self;
+}
+
+pub struct AppSettings {
+    pub silence_threshold_secs: f64,
+    pub vad_sensitivity: f32,
+    pub osc_target: SocketAddr,
+    pub target_language: String,
+    pub ui_locale: String,
+    pub log_level: LevelFilter,
+    pub api_key: String,  // decrypted, held in memory only
+}
+
+impl AppSettings {
+    pub fn load_with_password(password: &str) -> Result<(Self, Option<SecretsVault>), EncryptionError>;
+    pub fn save_with_password(&self, password: Option<&str>) -> Result<(), std::io::Error>;
+}
+
+pub struct DebouncedWriter { /* ... */ }
+impl DebouncedWriter {
+    pub fn new() -> Self;
+    pub fn mark_dirty(&mut self);
+    pub fn should_flush(&mut self) -> bool;
+    pub fn force_flush(&mut self) -> bool;
+}
+```
+
+### Concept: [Secret Encryption](../spec/vr2chatty/spec.md#concept-secret-encryption)
+
+The `encryption.rs` module provides password-based encryption of secret fields (API keys) using the `age` crate with scrypt KDF and ChaCha20-Poly1305 AEAD.
+
+- **KDF**: scrypt (via `age::Encryptor::with_user_passphrase`).
+- **AEAD**: ChaCha20-Poly1305 (age's default stream cipher).
+- **Verification**: A hardcoded magic string (`vr2chatty-password-verification`) is stored in the encrypted payload. On decryption, the magic string is verified to detect wrong passwords.
+- **Password prompt**: Always shown on startup before the main UI. First run → "Create" mode, returning user with secrets → "Unlock" mode, returning user without secrets → "Establish" mode.
+- **Minimum length**: 8 characters enforced.
+- **Failure recovery**: Wrong password → retry or reset. Reset clears all encrypted secrets without requiring the old password.
+- **Password change**: Available in settings UI via `change_password()` (decrypt with old, re-encrypt with new).
+- **Clear Secrets**: Removes `encrypted_secrets` from the settings file, resets API key.
+
+#### API Signatures
+
+```rust
+// src/encryption.rs
+pub const MAGIC_STRING: &str = "vr2chatty-password-verification";
+
+pub enum EncryptionError { WrongPassword, CorruptData(String), NoSecrets, PasswordTooShort, Other(String) }
+
+pub fn encrypt_secrets(secrets: &SecretsVault, password: &str) -> Result<String, EncryptionError>;
+pub fn decrypt_secrets(ciphertext_b64: &str, password: &str) -> Result<SecretsVault, EncryptionError>;
+pub fn change_password(ciphertext_b64: &str, old_password: &str, new_password: &str) -> Result<String, EncryptionError>;
+pub fn decrypt_secrets_from_file(password: &str) -> Result<SecretsVault, EncryptionError>;
+```
+
+#### Data Model
+
+```json
+// SecretsVault (before encryption)
+{
+  "magic": "vr2chatty-password-verification",
+  "api_key": "sk-abc123..."
+}
+```
+
+### Concept: [Audio Sensitivity Threshold](../spec/vr2chatty/spec.md#concept-audio-sensitivity-threshold)
+
+The VAD sensitivity threshold is now configurable via the `vad_sensitivity` field on `ChunkedPipeline`, settable via `set_vad_sensitivity()`. It maps directly to the `earshot` detector threshold — scores above this value are classified as voice.
+
+- **Default**: `0.5`
+- **Range**: `0.0` (most sensitive, detects almost anything) to `1.0` (least sensitive, requires strong speech signal).
+- **UI**: Settings panel provides −/+ buttons with 0.05 step increments, showing the current value (e.g., `0.50`).
+- **Persistence**: Stored in `SettingsFile::vad_sensitivity`, loaded at startup, wired into pipeline on startup.
+
+#### API Signatures
+
+```rust
+// src/pipeline.rs
+impl ChunkedPipeline {
+    pub fn set_vad_sensitivity(&mut self, sensitivity: f32);
+    pub fn vad_sensitivity(&self) -> f32;
+}
+```
 
 ### Concept: [Platform Compatibility](../spec/vr2chatty/spec.md#concept-platform-compatibility)
 
@@ -333,7 +452,7 @@ impl SttProvider for WhisperProvider { /* ... */ }
 ```rust
 // src/translation/deepseek.rs
 pub struct DeepseekProvider {
-    api_key: Option<String>, // never persisted to disk
+    api_key: Option<String>, // encrypted on disk, decrypted in memory
     configured: bool,
 }
 
@@ -360,12 +479,46 @@ Each locale is a single `.ftl` file in `src/i18n/`. At startup, `Localization::l
 
 Audio capture resampling uses **linear interpolation** rather than the `rubato` crate. rubato's fixed-chunk-size API requires structured frame-by-frame processing that is difficult to manage across the cpal callback boundary. Linear resampling is adequate for speech-to-text quality requirements. The `rubato` dependency remains declared in `Cargo.toml` for potential future integration.
 
+### Settings Persistence
+
+- Settings are persisted to `~/.vr2chatty/settings.json` via atomic write (write to `.tmp`, `fsync`, `rename`).
+- Unix file permissions are set to `0600` (owner read/write only).
+- Writes are debounced at 500ms to avoid excessive I/O during rapid UI changes (slider drag, text input).
+- On missing or corrupt settings files, defaults are used without error. The original corrupt file is preserved for inspection and overwritten on the next successful save.
+- On application exit, any pending debounced write is flushed immediately.
+
+### Secret Encryption
+
+- Uses the `age` crate v0.10 with scrypt KDF and ChaCha20-Poly1305 AEAD for password-based encryption.
+- Secret fields (`api_key`) are serialized to JSON with a magic string (`vr2chatty-password-verification`), encrypted, base64-encoded, and stored in `SettingsFile::encrypted_secrets`.
+- A password prompt (`CurrentPage::PasswordPrompt`) gates access to the main UI on every startup. Three modes: Create (first run), Unlock (returning user with secrets), Establish (returning user without secrets).
+- Wrong password offers retry or "Reset Password" (clears all encrypted secrets, requires new password creation).
+- Password change is supported via the settings UI (decrypt with old, re-encrypt with new).
+- `age` uses X25519 for the underlying key exchange (not post-quantum safe). The spec marks PQ as RECOMMENDED (not MUST), so this is a deferred concern.
+- The encryption password is held in memory for the session (`RootView::encryption_password`) and used to re-encrypt secrets on settings changes.
+
+### VAD Sensitivity
+
+- Replaces the hardcoded `const VAD_VOICE_THRESHOLD: f32 = 0.5` with a configurable `vad_sensitivity` field on `ChunkedPipeline`.
+- Default remains `0.5`. Clamped to `[0.0, 1.0]` on set.
+- Settings UI provides −/+ buttons with 0.05 increments and a live value display.
+- Value is persisted in settings and restored on startup.
+
+### Password Prompt UX
+
+- The `CurrentPage::PasswordPrompt` state gates access to Main/Settings pages.
+- Password input is handled via `on_key_down` on the prompt page, rendering `•` characters for each keystroke.
+- Ctrl+V paste is supported.
+- Enter submits; valid passwords proceed to main UI, invalid passwords show error with retry.
+- "Reset Password" button is always visible on the Unlock page; it clears secrets and proceeds to main UI without requiring the old password.
+- A reusable `PasswordInput` component (`ui/password_input.rs`) is available for masked input in other contexts.
+
 ### Translation Provider (`llm` crate)
 
 - The `llm` crate's `ChatRole` enum has only `User` and `Assistant` (no `System`). The system prompt is passed via `DeepSeekConfig.system` at client construction time. The target language instruction is embedded in the user message.
 - `ChatProvider::chat` is async; `TranslationProvider::translate` bridges back to sync via `tokio::runtime::Handle::try_current().block_on()`. The caller must ensure a Tokio runtime is active.
 - The translation system prompt is a fixed constant (`TRANSLATION_SYSTEM_PROMPT`), not user-customizable in v1.
-- The API key field is annotated `#[serde(skip, default)]` — held in memory only, never persisted to disk.
+- The API key is now encrypted on disk via the `age` crate (see [Concept: Secret Encryption]). The old `#[serde(skip)]` approach is superseded by password-based encryption with startup prompt.
 
 ### Pipeline
 
