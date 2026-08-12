@@ -1,18 +1,17 @@
 // UI module — gpui-component based views and app state.
 //
 // Provides reusable components:
-// - SettingsPanel: settings form with input fields and action buttons
 // - DisplayPanel: main display area with translation output and history
 // - HistoryList: scrollable list of last 5 dictation → translation entries
-// - PasswordInput: masked password entry (reused for API key)
+//
+// All input fields, buttons, and labels use gpui-component primitives
+// (Input, Button, Label) directly in main.rs.
 
 pub mod display_panel;
 pub mod history;
-pub mod password_input;
 pub mod settings_panel;
 
 pub use display_panel::{DisplayPanel, DisplayPanelProps};
-pub use settings_panel::{ActiveField, StatusRow};
 
 use gpui::SharedString;
 

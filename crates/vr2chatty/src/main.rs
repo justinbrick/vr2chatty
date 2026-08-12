@@ -1,13 +1,14 @@
 use gpui::{
-    div, prelude::*, px, size, App, Bounds, ClickEvent, Context, FocusHandle, Focusable,
-    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, Window, WindowBounds, WindowOptions,
+    div, prelude::*, px, size, App, Bounds, ClickEvent, Context, Entity, FocusHandle, Focusable,
+    InteractiveElement, IntoElement, ParentElement, Render, SharedString, Styled, Subscription,
+    Window, WindowBounds, WindowOptions,
 };
 use log::{error, info, warn};
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
 mod audio;
 pub mod dictation;
@@ -21,13 +22,20 @@ mod ui;
 
 use audio::AudioCapture;
 use dictation::whisper::WhisperProvider;
-use gpui_component::{h_flex, scroll::ScrollableElement, v_flex, ActiveTheme as _, Root};
+use gpui_component::{
+    button::{Button, ButtonVariants as _},
+    h_flex,
+    input::{Input, InputEvent, InputState},
+    label::Label,
+    scroll::ScrollableElement,
+    v_flex, ActiveTheme as _, Root, Sizable as _,
+};
 use osc::OscClient;
 use pipeline::{ChunkedPipeline, PipelineEvent, PipelineState};
 use settings::{AppSettings, DebouncedWriter};
 use translation::deepseek::DeepseekProvider;
 use translation::TranslationProvider;
-use ui::{ActiveField, DisplayPanel, DisplayPanelProps, StatusRow};
+use ui::{DisplayPanel, DisplayPanelProps};
 
 /// Which page is currently displayed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -57,11 +65,20 @@ struct RootView {
     silence_threshold_secs: String,
     vad_sensitivity: String,
     osc_target: String,
+    dictation_language: String,
     target_language: String,
     ui_locale: String,
     api_key: String,
     model_path: Option<String>,
     available_locales: Vec<String>,
+
+    // ── Input state entities (gpui-component) ───────────────────
+    silence_threshold_input: Entity<InputState>,
+    osc_target_input: Entity<InputState>,
+    dictation_language_input: Entity<InputState>,
+    target_language_input: Entity<InputState>,
+    api_key_input: Entity<InputState>,
+    password_input: Entity<InputState>,
 
     // ── Password / Encryption ───────────────────────────────────
     /// The encryption password set by the user (held in memory for the session).
@@ -81,7 +98,6 @@ struct RootView {
 
     // ── UI State ────────────────────────────────────────────────
     current_page: CurrentPage,
-    focused_field: ActiveField,
     focus_handle: FocusHandle,
 
     // ── Display State ───────────────────────────────────────────
@@ -105,6 +121,10 @@ struct RootView {
     /// Pending model path from file dialog (polled in render).
     pending_model_rx:
         Option<futures::channel::oneshot::Receiver<gpui::Result<Option<Vec<PathBuf>>>>>,
+
+    // ── Subscriptions ───────────────────────────────────────────
+    /// Input event subscriptions that must be kept alive.
+    _input_subscriptions: Vec<Subscription>,
 }
 
 impl RootView {
@@ -144,203 +164,277 @@ impl RootView {
         }
     }
 
-    /// Push text into the currently focused field.
-    fn insert_text(&mut self, text: &str) {
-        match self.focused_field {
-            ActiveField::SilenceThreshold => {
-                if text.chars().all(|c| c.is_ascii_digit() || c == '.') {
-                    self.silence_threshold_secs.push_str(text);
-                }
-            }
-            ActiveField::OscTarget => {
-                self.osc_target.push_str(text);
-            }
-            ActiveField::TargetLanguage => {
-                self.target_language.push_str(text);
-            }
-            ActiveField::ApiKey => {
-                self.api_key.push_str(text);
-            }
-            ActiveField::None => {}
-        }
-    }
+    /// Create a new RootView with InputState entities for all fields.
+    fn new(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        app_settings: &AppSettings,
+        prompt_mode: PasswordPromptMode,
+        has_encrypted_secrets: bool,
+        locales: Vec<String>,
+        pipeline: Arc<Mutex<ChunkedPipeline>>,
+        event_rx: mpsc::Receiver<Vec<PipelineEvent>>,
+    ) -> Self {
+        let silence_threshold_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("e.g. 1.5")
+                .default_value(format!("{:.1}", app_settings.silence_threshold_secs))
+        });
+        let osc_target_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("e.g. 127.0.0.1:9000")
+                .default_value(app_settings.osc_target.to_string())
+        });
+        let dictation_language_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("e.g. en")
+                .default_value(app_settings.dictation_language.clone())
+        });
+        let target_language_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("e.g. ja")
+                .default_value(app_settings.target_language.clone())
+        });
+        let api_key_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("sk-…").masked(true));
+        let password_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Enter password (min 8 characters)")
+                .masked(true)
+        });
 
-    /// Handle key events for text input fields.
-    fn handle_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
-        if self.focused_field == ActiveField::None {
-            return;
-        }
-
-        let key = &event.keystroke.key;
-        let modifiers = &event.keystroke.modifiers;
-
-        // Ctrl+V / Cmd+V: paste from clipboard
-        if key.as_str() == "v" && (modifiers.control || modifiers.platform) {
-            if let Some(item) = cx.read_from_clipboard() {
-                if let Some(text) = item.text() {
-                    self.insert_text(&text);
-                    cx.notify();
-                }
-            }
-            return;
-        }
-
-        // Escape or Enter: defocus and apply
-        if matches!(key.as_str(), "escape" | "enter") {
-            match self.focused_field {
-                ActiveField::SilenceThreshold => {
-                    if let Ok(val) = self.silence_threshold_secs.parse::<f64>() {
-                        if let Ok(mut p) = self.pipeline.lock() {
-                            p.set_silence_threshold(val);
-                        }
-                        self.settings_writer.mark_dirty();
+        // Subscribe to InputEvent::Change on each settings input to keep
+        // RootView string fields in sync (no mark_dirty — too expensive per keystroke).
+        //
+        // Also subscribe to InputEvent::PressEnter to apply the current value
+        // to the pipeline and schedule a settings save.
+        let _input_subscriptions = vec![
+            // ── Silence threshold ─────────────────────────────
+            cx.subscribe_in(&silence_threshold_input, window, {
+                |this: &mut Self, _input, ev: &InputEvent, _window, cx| match ev {
+                    InputEvent::Change => {
+                        let val = this.silence_threshold_input.read(cx).value().to_string();
+                        this.silence_threshold_secs = val;
                     }
-                }
-                ActiveField::OscTarget => {
-                    if let Ok(addr) = self.osc_target.parse::<std::net::SocketAddr>() {
-                        if let Ok(mut p) = self.pipeline.lock() {
-                            p.update_osc_target(addr);
-                        }
-                        self.settings_writer.mark_dirty();
-                    }
-                }
-                ActiveField::TargetLanguage => {
-                    if let Ok(mut p) = self.pipeline.lock() {
-                        p.set_target_language(&self.target_language);
-                    }
-                    self.settings_writer.mark_dirty();
-                }
-                ActiveField::ApiKey => {
-                    if let Ok(mut p) = self.pipeline.lock() {
-                        let mut translator = DeepseekProvider::new();
-                        translator.set_api_key(&self.api_key);
-                        self.translator_configured = translator.is_configured();
-                        p.update_translator(Box::new(translator));
-                    }
-                    self.settings_writer.mark_dirty();
-                }
-                ActiveField::None => {}
-            }
-            self.focused_field = ActiveField::None;
-            cx.notify();
-            return;
-        }
-
-        // Backspace: remove last character
-        if key.as_str() == "backspace" {
-            match self.focused_field {
-                ActiveField::SilenceThreshold => {
-                    self.silence_threshold_secs.pop();
-                }
-                ActiveField::OscTarget => {
-                    self.osc_target.pop();
-                }
-                ActiveField::TargetLanguage => {
-                    self.target_language.pop();
-                }
-                ActiveField::ApiKey => {
-                    self.api_key.pop();
-                }
-                ActiveField::None => {}
-            }
-            cx.notify();
-            return;
-        }
-
-        // Regular text input
-        let text = event.keystroke.key_char.as_deref().unwrap_or("");
-        if text.is_empty() {
-            return;
-        }
-        self.insert_text(text);
-        cx.notify();
-    }
-
-    /// Handle key events for the password prompt page.
-    fn handle_password_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
-        let key = &event.keystroke.key;
-        let modifiers = &event.keystroke.modifiers;
-
-        // Ctrl+V paste
-        if key.as_str() == "v" && (modifiers.control || modifiers.platform) {
-            if let Some(item) = cx.read_from_clipboard() {
-                if let Some(text) = item.text() {
-                    let clean: String = text.chars().filter(|c| !c.is_control()).collect();
-                    self.prompt_password.push_str(&clean);
-                    self.prompt_error = None;
-                    cx.notify();
-                }
-            }
-            return;
-        }
-
-        // Enter — attempt unlock / set password
-        if key.as_str() == "enter" {
-            if self.prompt_password.len() < 8 {
-                self.prompt_error = Some("Password must be at least 8 characters.".into());
-                cx.notify();
-                return;
-            }
-
-            match self.password_prompt_mode {
-                PasswordPromptMode::Create | PasswordPromptMode::Establish => {
-                    // Set the password and proceed.
-                    self.encryption_password = Some(self.prompt_password.clone());
-                    self.prompt_password.clear();
-                    self.prompt_error = None;
-                    self.proceed_to_main(cx);
-                }
-                PasswordPromptMode::Unlock => {
-                    // Try to decrypt.
-                    match encryption::decrypt_secrets_from_file(&self.prompt_password) {
-                        Ok(vault) => {
-                            self.encryption_password = Some(self.prompt_password.clone());
-                            self.api_key = vault.api_key;
-                            self.prompt_password.clear();
-                            self.prompt_error = None;
-                            self.update_translator_with_api_key();
-                            self.proceed_to_main(cx);
-                        }
-                        Err(_) => {
-                            self.prompt_error =
-                                Some("Incorrect password. Please try again or reset.".into());
+                    InputEvent::PressEnter { .. } => {
+                        if let Ok(val) = this.silence_threshold_secs.parse::<f64>() {
+                            if let Ok(mut p) = this.pipeline.lock() {
+                                p.set_silence_threshold(val);
+                            }
+                            this.settings_writer.mark_dirty();
                             cx.notify();
                         }
                     }
+                    _ => {}
+                }
+            }),
+            // ── OSC target ────────────────────────────────────
+            cx.subscribe_in(&osc_target_input, window, {
+                |this: &mut Self, _input, ev: &InputEvent, _window, cx| match ev {
+                    InputEvent::Change => {
+                        let val = this.osc_target_input.read(cx).value().to_string();
+                        this.osc_target = val;
+                    }
+                    InputEvent::PressEnter { .. } => {
+                        if let Ok(addr) = this.osc_target.parse::<std::net::SocketAddr>() {
+                            if let Ok(mut p) = this.pipeline.lock() {
+                                p.update_osc_target(addr);
+                            }
+                            this.settings_writer.mark_dirty();
+                            cx.notify();
+                        }
+                    }
+                    _ => {}
+                }
+            }),
+            // ── Dictation language ────────────────────────────
+            cx.subscribe_in(&dictation_language_input, window, {
+                |this: &mut Self, _input, ev: &InputEvent, _window, cx| match ev {
+                    InputEvent::Change => {
+                        let val = this.dictation_language_input.read(cx).value().to_string();
+                        this.dictation_language = val;
+                    }
+                    InputEvent::PressEnter { .. } => {
+                        // Load the model *before* taking the pipeline lock so
+                        // slow disk I/O doesn't block the audio-pipeline thread.
+                        let mut provider = WhisperProvider::new();
+                        if let Some(ref path) = this.model_path {
+                            if let Err(e) = provider.load_model(std::path::Path::new(path)) {
+                                warn!("Failed to reload model after language change: {:?}", e);
+                                this.stt_configured = false;
+                            } else {
+                                this.stt_configured = true;
+                            }
+                        }
+                        provider.set_language(&this.dictation_language);
+                        if let Ok(mut p) = this.pipeline.lock() {
+                            p.update_stt(Box::new(provider));
+                        }
+                        this.settings_writer.mark_dirty();
+                        cx.notify();
+                    }
+                    _ => {}
+                }
+            }),
+            // ── Target language ───────────────────────────────
+            cx.subscribe_in(&target_language_input, window, {
+                |this: &mut Self, _input, ev: &InputEvent, _window, cx| match ev {
+                    InputEvent::Change => {
+                        let val = this.target_language_input.read(cx).value().to_string();
+                        this.target_language = val;
+                    }
+                    InputEvent::PressEnter { .. } => {
+                        if let Ok(mut p) = this.pipeline.lock() {
+                            p.set_target_language(&this.target_language);
+                        }
+                        this.settings_writer.mark_dirty();
+                        cx.notify();
+                    }
+                    _ => {}
+                }
+            }),
+            // ── API key ────────────────────────────────────────
+            cx.subscribe_in(&api_key_input, window, {
+                |this: &mut Self, _input, ev: &InputEvent, _window, cx| match ev {
+                    InputEvent::Change => {
+                        let val = this.api_key_input.read(cx).value().to_string();
+                        this.api_key = val;
+                    }
+                    InputEvent::PressEnter { .. } => {
+                        this.update_translator_with_api_key();
+                        this.settings_writer.mark_dirty();
+                        cx.notify();
+                    }
+                    _ => {}
+                }
+            }),
+            // ── Password prompt ────────────────────────────────
+            cx.subscribe_in(&password_input, window, {
+                |this: &mut Self, _input, ev: &InputEvent, _window, cx| match ev {
+                    InputEvent::Change => {
+                        let val = this.password_input.read(cx).value().to_string();
+                        this.prompt_password = val;
+                        this.prompt_error = None;
+                    }
+                    InputEvent::PressEnter { .. } => {
+                        this.submit_password(cx);
+                    }
+                    _ => {}
+                }
+            }),
+        ];
+
+        // Poll the pipeline event channel periodically so translations and
+        // state changes appear in the UI even when the user isn't actively
+        // interacting. Without this, the bounded event channel could fill up
+        // and block the audio-pipeline thread.
+        cx.spawn(|this: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+            let mut cx = cx.clone();
+            async move {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(200))
+                        .await;
+                    if this
+                        .update(&mut cx, |this, cx| {
+                            this.poll_events_and_dialogs(cx);
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
                 }
             }
-            return;
-        }
+        })
+        .detach();
 
-        // Escape — no-op on password prompt (can't skip)
-        if key.as_str() == "escape" {
-            return;
-        }
+        Self {
+            silence_threshold_secs: format!("{:.1}", app_settings.silence_threshold_secs),
+            vad_sensitivity: format!("{:.2}", app_settings.vad_sensitivity),
+            osc_target: app_settings.osc_target.to_string(),
+            dictation_language: app_settings.dictation_language.clone(),
+            target_language: app_settings.target_language.clone(),
+            ui_locale: app_settings.ui_locale.clone(),
+            api_key: String::new(),
+            model_path: None,
+            available_locales: locales,
 
-        // Backspace
-        if key.as_str() == "backspace" {
-            self.prompt_password.pop();
-            self.prompt_error = None;
+            silence_threshold_input,
+            osc_target_input,
+            dictation_language_input,
+            target_language_input,
+            api_key_input,
+            password_input,
+
+            encryption_password: None,
+            password_prompt_mode: prompt_mode,
+            prompt_password: String::new(),
+            prompt_error: None,
+            has_encrypted_secrets,
+
+            settings_writer: DebouncedWriter::new(),
+
+            current_page: CurrentPage::PasswordPrompt,
+            focus_handle: cx.focus_handle(),
+
+            translated_text: None,
+            source_text: None,
+            translation_error: None,
+            stt_error: None,
+            osc_unreachable: false,
+            pipeline_state: PipelineState::Idle,
+            is_dictating: false,
+            stt_configured: false,
+            translator_configured: false,
+
+            history: Vec::new(),
+            pipeline,
+            event_rx: Some(event_rx),
+            pending_model_rx: None,
+
+            _input_subscriptions,
+        }
+    }
+
+    /// Handle password prompt submission (called from Button on_click or subscription).
+    fn submit_password(&mut self, cx: &mut Context<Self>) {
+        self.prompt_password = self.password_input.read(cx).value().to_string();
+        if self.prompt_password.len() < 8 {
+            self.prompt_error = Some("Password must be at least 8 characters.".into());
             cx.notify();
             return;
         }
 
-        // Regular text input
-        let text = event.keystroke.key_char.as_deref().unwrap_or("");
-        if text.is_empty() {
-            return;
-        }
-        for ch in text.chars() {
-            if !ch.is_control() {
-                self.prompt_password.push(ch);
+        match self.password_prompt_mode {
+            PasswordPromptMode::Create | PasswordPromptMode::Establish => {
+                self.encryption_password = Some(self.prompt_password.clone());
+                self.prompt_password.clear();
+                self.prompt_error = None;
+                self.proceed_to_main(cx);
+            }
+            PasswordPromptMode::Unlock => {
+                match encryption::decrypt_secrets_from_file(&self.prompt_password) {
+                    Ok(vault) => {
+                        self.encryption_password = Some(self.prompt_password.clone());
+                        self.api_key = vault.api_key;
+                        self.prompt_password.clear();
+                        self.prompt_error = None;
+                        self.update_translator_with_api_key();
+                        self.proceed_to_main(cx);
+                    }
+                    Err(_) => {
+                        self.prompt_error =
+                            Some("Incorrect password. Please try again or reset.".into());
+                        cx.notify();
+                    }
+                }
             }
         }
-        self.prompt_error = None;
-        cx.notify();
     }
 
     /// Handle the "Reset Password" action from the prompt page.
     fn reset_password_action(&mut self, cx: &mut Context<Self>) {
+        self.prompt_password = self.password_input.read(cx).value().to_string();
         self.encryption_password = Some(self.prompt_password.clone());
         self.prompt_password.clear();
         self.prompt_error = None;
@@ -409,6 +503,7 @@ impl RootView {
                 .osc_target
                 .parse()
                 .unwrap_or_else(|_| "127.0.0.1:9000".parse().unwrap()),
+            dictation_language: self.dictation_language.clone(),
             target_language: self.target_language.clone(),
             ui_locale: self.ui_locale.clone(),
             log_level: log::LevelFilter::Info,
@@ -470,6 +565,7 @@ impl RootView {
                             let path_str = path.display().to_string();
                             info!("Selected Whisper model: {}", path_str);
                             let mut provider = WhisperProvider::new();
+                            provider.set_language(&self.dictation_language);
                             match provider.load_model(&path) {
                                 Ok(()) => {
                                     if let Ok(mut p) = self.pipeline.lock() {
@@ -532,20 +628,13 @@ impl RootView {
             PasswordPromptMode::Unlock => "Unlock",
         };
 
-        let masked_display: SharedString = if self.prompt_password.is_empty() {
-            SharedString::default()
-        } else {
-            SharedString::from("•".repeat(self.prompt_password.len()))
-        };
-
         let has_error = self.prompt_error.is_some();
         let show_reset =
             self.password_prompt_mode == PasswordPromptMode::Unlock && self.has_encrypted_secrets;
 
-        let focus_handle = self.focus_handle.clone();
+        let password_input = self.password_input.clone();
 
         div()
-            .track_focus(&focus_handle)
             .size_full()
             .flex()
             .flex_col()
@@ -553,11 +642,6 @@ impl RootView {
             .justify_center()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            .on_key_down(cx.listener(
-                |this, event: &KeyDownEvent, _window, cx| {
-                    this.handle_password_key_down(event, cx);
-                },
-            ))
             .child(
                 v_flex()
                     .gap_4()
@@ -565,55 +649,26 @@ impl RootView {
                     .items_center()
                     // Title
                     .child(
-                        div()
+                        Label::new(title)
                             .text_xl()
                             .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(cx.theme().primary)
-                            .child(SharedString::from(title)),
+                            .text_color(cx.theme().primary),
                     )
-                    // Password field
-                    .child(
-                        div()
-                            .w_full()
-                            .px_3()
-                            .py_2()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(if has_error {
-                                cx.theme().danger
-                            } else {
-                                cx.theme().border
-                            })
-                            .bg(cx.theme().muted.opacity(0.15))
-                            .text_color(if self.prompt_password.is_empty() {
-                                cx.theme().muted_foreground.opacity(0.6)
-                            } else {
-                                cx.theme().foreground
-                            })
-                            .cursor_text()
-                            .child(if masked_display.is_empty() {
-                                SharedString::from("Enter password (min 8 characters)")
-                            } else {
-                                masked_display
-                            }),
-                    )
+                    // Password input field
+                    .child(Input::new(&password_input).mask_toggle().small().w_full())
                     // Error message
                     .when(has_error, |d| {
                         d.child(
-                            div()
+                            Label::new(self.prompt_error.clone().unwrap_or_default().as_str())
                                 .text_sm()
-                                .text_color(cx.theme().danger)
-                                .child(SharedString::from(
-                                    self.prompt_error.clone().unwrap_or_default(),
-                                )),
+                                .text_color(cx.theme().danger),
                         )
                     })
                     // Min length hint
                     .child(
-                        div()
+                        Label::new("Password must be at least 8 characters.")
                             .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(SharedString::from("Password must be at least 8 characters.")),
+                            .text_color(cx.theme().muted_foreground),
                     )
                     // Buttons row
                     .child(
@@ -621,84 +676,33 @@ impl RootView {
                             .gap_3()
                             .w_full()
                             .justify_center()
-                            // Unlock / Set Password button
                             .child(
-                                div()
-                                    .px_6()
-                                    .py_2()
-                                    .rounded_md()
-                                    .bg(cx.theme().primary)
-                                    .text_color(cx.theme().primary_foreground)
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .cursor_pointer()
-                                    .id("password-submit")
-                                    .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
-                                        // Simulate Enter press
-                                        if this.prompt_password.len() >= 8 {
-                                            match this.password_prompt_mode {
-                                                PasswordPromptMode::Create
-                                                | PasswordPromptMode::Establish => {
-                                                    this.encryption_password =
-                                                        Some(this.prompt_password.clone());
-                                                    this.prompt_password.clear();
-                                                    this.prompt_error = None;
-                                                    this.proceed_to_main(cx);
-                                                }
-                                                PasswordPromptMode::Unlock => {
-                                                    match encryption::decrypt_secrets_from_file(
-                                                        &this.prompt_password,
-                                                    ) {
-                                                        Ok(vault) => {
-                                                            this.encryption_password =
-                                                                Some(this.prompt_password.clone());
-                                                            this.api_key = vault.api_key;
-                                                            this.prompt_password.clear();
-                                                            this.prompt_error = None;
-                                                            this.update_translator_with_api_key();
-                                                            this.proceed_to_main(cx);
-                                                        }
-                                                        Err(_) => {
-                                                            this.prompt_error = Some(
-                                                                "Incorrect password. Please try again or reset."
-                                                                    .into(),
-                                                            );
-                                                            cx.notify();
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        } else {
-                                            this.prompt_error = Some(
-                                                "Password must be at least 8 characters.".into(),
-                                            );
-                                            cx.notify();
-                                        }
-                                    }))
-                                    .child(SharedString::from(button_label)),
+                                Button::new("password-submit")
+                                    .label(button_label)
+                                    .primary()
+                                    .compact()
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                                        this.submit_password(cx);
+                                    })),
                             )
-                            // Reset Password button (only shown when unlocking)
                             .when(show_reset, |d| {
                                 d.child(
-                                    div()
-                                        .px_4()
-                                        .py_2()
-                                        .rounded_md()
-                                        .border_1()
-                                        .border_color(cx.theme().danger.opacity(0.6))
-                                        .text_color(cx.theme().danger)
-                                        .cursor_pointer()
-                                        .id("password-reset")
+                                    Button::new("password-reset")
+                                        .label("Reset Password")
+                                        .danger()
+                                        .ghost()
+                                        .compact()
                                         .on_click(cx.listener(
                                             |this, _: &ClickEvent, _window, cx| {
                                                 this.reset_password_action(cx);
                                             },
-                                        ))
-                                        .child(SharedString::from("Reset Password")),
+                                        )),
                                 )
                             }),
                     ),
             )
     }
+
     /// Render the main page: title bar + display panel.
     fn render_main_page(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let history_pairs: Vec<(SharedString, SharedString)> = self
@@ -707,9 +711,7 @@ impl RootView {
             .map(|(s, t)| (SharedString::from(s.clone()), SharedString::from(t.clone())))
             .collect();
 
-        let focus_handle = self.focus_handle.clone();
         div()
-            .track_focus(&focus_handle)
             .size_full()
             .flex()
             .flex_col()
@@ -722,52 +724,37 @@ impl RootView {
                     .items_center()
                     .justify_between()
                     .child(
-                        div()
+                        Label::new("VR2Chatty")
                             .text_lg()
                             .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(cx.theme().primary)
-                            .child(SharedString::from("VR2Chatty")),
+                            .text_color(cx.theme().primary),
                     )
                     .child(
                         h_flex()
                             .gap_3()
                             .items_center()
                             .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(SharedString::from(format!(
-                                        "Pipeline: {:?} | {}",
-                                        self.pipeline_state,
-                                        if self.is_dictating {
-                                            "Dictating"
-                                        } else {
-                                            "Idle"
-                                        }
-                                    ))),
+                                Label::new(format!(
+                                    "Pipeline: {:?} | {}",
+                                    self.pipeline_state,
+                                    if self.is_dictating {
+                                        "Dictating"
+                                    } else {
+                                        "Idle"
+                                    }
+                                ))
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground),
                             )
                             .child(
-                                div()
-                                    .px_2()
-                                    .py_1()
-                                    .rounded_md()
-                                    .border_1()
-                                    .border_color(cx.theme().border)
-                                    .bg(cx.theme().muted.opacity(0.1))
-                                    .text_color(cx.theme().muted_foreground)
-                                    .hover(|s| {
-                                        s.bg(cx.theme().primary.opacity(0.15))
-                                            .text_color(cx.theme().primary)
-                                    })
-                                    .cursor_pointer()
-                                    .text_sm()
-                                    .id("open-settings")
+                                Button::new("open-settings")
+                                    .label("\u{2699} Settings")
+                                    .secondary()
+                                    .compact()
                                     .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
                                         this.current_page = CurrentPage::Settings;
-                                        this.focused_field = ActiveField::None;
                                         cx.notify();
-                                    }))
-                                    .child(SharedString::from("\u{2699} Settings")),
+                                    })),
                             ),
                     ),
             )
@@ -791,33 +778,23 @@ impl RootView {
     fn render_settings_page(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let locales = self.available_locales.clone();
         let current_locale = self.ui_locale.clone();
-        let locale_items: Vec<gpui::AnyElement> = locales
-            .iter()
-            .map(|loc| {
-                let is_current = *loc == current_locale;
-                let primary = cx.theme().primary;
-                let muted = cx.theme().muted_foreground;
-                div()
-                    .px_3()
-                    .py_1()
-                    .hover(move |s| s.bg(primary.opacity(0.1)))
-                    .text_color(if is_current { primary } else { muted })
-                    .child(SharedString::from(loc.clone()))
-                    .into_any_element()
-            })
-            .collect();
 
-        let dictation_label = if self.is_dictating {
+        let _dictation_label = if self.is_dictating {
             "Stop Dictation"
         } else {
             "Start Dictation"
         };
 
-        let focused = self.focused_field;
-        let focus_handle = self.focus_handle.clone();
+        let muted = cx.theme().muted_foreground;
+
+        // Clone all input entities for use in closures
+        let silence_input = self.silence_threshold_input.clone();
+        let osc_input = self.osc_target_input.clone();
+        let dict_lang_input = self.dictation_language_input.clone();
+        let target_lang_input = self.target_language_input.clone();
+        let api_key_input = self.api_key_input.clone();
 
         div()
-            .track_focus(&focus_handle)
             .size_full()
             .flex()
             .flex_col()
@@ -825,42 +802,25 @@ impl RootView {
             .text_color(cx.theme().foreground)
             .p_4()
             .gap_3()
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
-                this.handle_key_down(event, cx);
-            }))
             .child(
                 h_flex()
                     .items_center()
                     .gap_3()
                     .child(
-                        div()
-                            .px_3()
-                            .py_1()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(cx.theme().border)
-                            .bg(cx.theme().muted.opacity(0.1))
-                            .text_color(cx.theme().muted_foreground)
-                            .hover(|s| {
-                                s.bg(cx.theme().primary.opacity(0.15))
-                                    .text_color(cx.theme().primary)
-                            })
-                            .cursor_pointer()
-                            .text_sm()
-                            .id("back-to-main")
+                        Button::new("back-to-main")
+                            .label("\u{2190} Back")
+                            .secondary()
+                            .compact()
                             .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
                                 this.current_page = CurrentPage::Main;
-                                this.focused_field = ActiveField::None;
                                 cx.notify();
-                            }))
-                            .child(SharedString::from("\u{2190} Back")),
+                            })),
                     )
                     .child(
-                        div()
+                        Label::new("Settings")
                             .text_lg()
                             .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(cx.theme().primary)
-                            .child(SharedString::from("Settings")),
+                            .text_color(cx.theme().primary),
                     ),
             )
             .child(
@@ -873,51 +833,13 @@ impl RootView {
                     .rounded_md()
                     .bg(cx.theme().primary.opacity(0.12))
                     .overflow_y_scrollbar()
-                    .child({
-                        let active = focused == ActiveField::SilenceThreshold;
-                        let border = if active {
-                            cx.theme().primary
-                        } else {
-                            cx.theme().border
-                        };
-                        let bg = cx.theme().muted.opacity(0.15);
-                        let display_val = if self.silence_threshold_secs.is_empty() {
-                            SharedString::from("(click to edit)")
-                        } else {
-                            SharedString::from(self.silence_threshold_secs.clone())
-                        };
-                        h_flex()
-                            .items_center()
-                            .py_1()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .text_sm()
-                                    .flex_shrink_0()
-                                    .w(px(160.0))
-                                    .child(SharedString::from("Silence Threshold (s)")),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .px_3()
-                                    .py_1p5()
-                                    .rounded_md()
-                                    .border_1()
-                                    .border_color(border)
-                                    .bg(bg)
-                                    .text_color(cx.theme().foreground)
-                                    .cursor_text()
-                                    .id("field-silence-threshold")
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
-                                        this.focused_field = ActiveField::SilenceThreshold;
-                                        cx.notify();
-                                    }))
-                                    .child(display_val),
-                            )
-                    })
-                    // ── VAD Sensitivity slider ──────────────────
+                    // ── Silence Threshold ──────────────────
+                    .child(settings_input_row(
+                        "Silence Threshold (s)",
+                        &silence_input,
+                        cx,
+                    ))
+                    // ── VAD Sensitivity ───────────────────
                     .child({
                         let current_val = self.vad_sensitivity.parse::<f32>().unwrap_or(0.5);
                         h_flex()
@@ -925,39 +847,26 @@ impl RootView {
                             .py_1()
                             .gap_2()
                             .child(
-                                div()
-                                    .text_color(cx.theme().muted_foreground)
+                                Label::new("VAD Sensitivity")
+                                    .text_color(muted)
                                     .text_sm()
                                     .flex_shrink_0()
-                                    .w(px(160.0))
-                                    .child(SharedString::from("VAD Sensitivity")),
+                                    .w(px(160.0)),
                             )
                             .child(
-                                div()
+                                Label::new(format!("{:.2}", current_val))
                                     .flex_1()
                                     .px_3()
-                                    .py_1()
-                                    .rounded_md()
-                                    .border_1()
-                                    .border_color(cx.theme().border)
-                                    .bg(cx.theme().muted.opacity(0.1))
-                                    .text_color(cx.theme().foreground)
-                                    .child(SharedString::from(format!("{:.2}", current_val))),
+                                    .py_1(),
                             )
                             .child(
                                 h_flex()
                                     .gap_2()
                                     .child(
-                                        div()
-                                            .px_2()
-                                            .py_1()
-                                            .rounded_md()
-                                            .border_1()
-                                            .border_color(cx.theme().border)
-                                            .bg(cx.theme().muted.opacity(0.15))
-                                            .text_color(cx.theme().muted_foreground)
-                                            .cursor_pointer()
-                                            .id("vad-less")
+                                        Button::new("vad-less")
+                                            .label("\u{2212}")
+                                            .secondary()
+                                            .compact()
                                             .on_click(cx.listener(
                                                 |this, _: &ClickEvent, _window, cx| {
                                                     let val: f32 =
@@ -971,20 +880,13 @@ impl RootView {
                                                     }
                                                     cx.notify();
                                                 },
-                                            ))
-                                            .child(SharedString::from("\u{2212}")),
+                                            )),
                                     )
                                     .child(
-                                        div()
-                                            .px_2()
-                                            .py_1()
-                                            .rounded_md()
-                                            .border_1()
-                                            .border_color(cx.theme().border)
-                                            .bg(cx.theme().muted.opacity(0.15))
-                                            .text_color(cx.theme().muted_foreground)
-                                            .cursor_pointer()
-                                            .id("vad-more")
+                                        Button::new("vad-more")
+                                            .label("+")
+                                            .secondary()
+                                            .compact()
                                             .on_click(cx.listener(
                                                 |this, _: &ClickEvent, _window, cx| {
                                                     let val: f32 =
@@ -998,147 +900,27 @@ impl RootView {
                                                     }
                                                     cx.notify();
                                                 },
-                                            ))
-                                            .child(SharedString::from("+")),
+                                            )),
                                     ),
                             )
                     })
-                    .child({
-                        let active = focused == ActiveField::OscTarget;
-                        let border = if active {
-                            cx.theme().primary
-                        } else {
-                            cx.theme().border
-                        };
-                        let bg = cx.theme().muted.opacity(0.15);
-                        let display_val = if self.osc_target.is_empty() {
-                            SharedString::from("(click to edit)")
-                        } else {
-                            SharedString::from(self.osc_target.clone())
-                        };
-                        h_flex()
-                            .items_center()
-                            .py_1()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .text_sm()
-                                    .flex_shrink_0()
-                                    .w(px(160.0))
-                                    .child(SharedString::from("OSC Target")),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .px_3()
-                                    .py_1p5()
-                                    .rounded_md()
-                                    .border_1()
-                                    .border_color(border)
-                                    .bg(bg)
-                                    .text_color(cx.theme().foreground)
-                                    .cursor_text()
-                                    .id("field-osc-target")
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
-                                        this.focused_field = ActiveField::OscTarget;
-                                        cx.notify();
-                                    }))
-                                    .child(display_val),
-                            )
-                    })
-                    .child({
-                        let active = focused == ActiveField::TargetLanguage;
-                        let border = if active {
-                            cx.theme().primary
-                        } else {
-                            cx.theme().border
-                        };
-                        let bg = cx.theme().muted.opacity(0.15);
-                        let display_val = if self.target_language.is_empty() {
-                            SharedString::from("(click to edit)")
-                        } else {
-                            SharedString::from(self.target_language.clone())
-                        };
-                        h_flex()
-                            .items_center()
-                            .py_1()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .text_sm()
-                                    .flex_shrink_0()
-                                    .w(px(160.0))
-                                    .child(SharedString::from("Target Language")),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .px_3()
-                                    .py_1p5()
-                                    .rounded_md()
-                                    .border_1()
-                                    .border_color(border)
-                                    .bg(bg)
-                                    .text_color(cx.theme().foreground)
-                                    .cursor_text()
-                                    .id("field-target-language")
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
-                                        this.focused_field = ActiveField::TargetLanguage;
-                                        cx.notify();
-                                    }))
-                                    .child(display_val),
-                            )
-                    })
-                    .child({
-                        let active = focused == ActiveField::ApiKey;
-                        let border = if active {
-                            cx.theme().primary
-                        } else {
-                            cx.theme().border
-                        };
-                        let bg = cx.theme().muted.opacity(0.15);
-                        let display_val = if self.api_key.is_empty() {
-                            SharedString::from("(click to edit)")
-                        } else {
-                            SharedString::from("*".repeat(self.api_key.len().min(16)))
-                        };
-                        h_flex()
-                            .items_center()
-                            .py_1()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .text_sm()
-                                    .flex_shrink_0()
-                                    .w(px(160.0))
-                                    .child(SharedString::from("DeepSeek API Key")),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .px_3()
-                                    .py_1p5()
-                                    .rounded_md()
-                                    .border_1()
-                                    .border_color(border)
-                                    .bg(bg)
-                                    .text_color(if self.api_key.is_empty() {
-                                        cx.theme().muted_foreground.opacity(0.6)
-                                    } else {
-                                        cx.theme().foreground
-                                    })
-                                    .cursor_text()
-                                    .id("field-api-key")
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
-                                        this.focused_field = ActiveField::ApiKey;
-                                        cx.notify();
-                                    }))
-                                    .child(display_val),
-                            )
-                    })
+                    // ── OSC Target ────────────────────────
+                    .child(settings_input_row("OSC Target", &osc_input, cx))
+                    // ── Dictation Language ────────────────
+                    .child(settings_input_row(
+                        "Dictation Language",
+                        &dict_lang_input,
+                        cx,
+                    ))
+                    // ── Target Language ───────────────────
+                    .child(settings_input_row(
+                        "Target Language",
+                        &target_lang_input,
+                        cx,
+                    ))
+                    // ── DeepSeek API Key ──────────────────
+                    .child(settings_input_row("DeepSeek API Key", &api_key_input, cx))
+                    // ── UI Language ───────────────────────
                     .child(
                         v_flex()
                             .gap_1()
@@ -1148,24 +930,14 @@ impl RootView {
                                     .py_1()
                                     .gap_2()
                                     .child(
-                                        div()
-                                            .text_color(cx.theme().muted_foreground)
+                                        Label::new("UI Language")
+                                            .text_color(muted)
                                             .text_sm()
                                             .flex_shrink_0()
-                                            .w(px(160.0))
-                                            .child(SharedString::from("UI Language")),
+                                            .w(px(160.0)),
                                     )
                                     .child(
-                                        div()
-                                            .flex_1()
-                                            .px_3()
-                                            .py_1()
-                                            .rounded_md()
-                                            .border_1()
-                                            .border_color(cx.theme().border)
-                                            .bg(cx.theme().muted.opacity(0.1))
-                                            .text_color(cx.theme().foreground)
-                                            .child(SharedString::from(self.ui_locale.clone())),
+                                        Label::new(self.ui_locale.clone()).flex_1().px_3().py_1(),
                                     ),
                             )
                             .child(
@@ -1175,10 +947,24 @@ impl RootView {
                                     .border_1()
                                     .border_color(cx.theme().border)
                                     .rounded_md()
-                                    .children(locale_items),
+                                    .children(locales.iter().map(|loc| {
+                                        let loc_s = loc.clone();
+                                        let is_current = *loc == current_locale;
+                                        let primary = cx.theme().primary;
+                                        let muted_fg = cx.theme().muted_foreground;
+                                        div()
+                                            .px_3()
+                                            .py_1()
+                                            .hover(move |s| s.bg(primary.opacity(0.1)))
+                                            .text_color(if is_current { primary } else { muted_fg })
+                                            .cursor_pointer()
+                                            .child(SharedString::from(loc_s))
+                                            .into_any_element()
+                                    })),
                             ),
                     )
-                    .child(StatusRow::new(
+                    // ── Dictation Provider status ────────
+                    .child(status_row(
                         "Dictation Provider",
                         if self.stt_configured {
                             "Whisper (local) — loaded"
@@ -1186,64 +972,54 @@ impl RootView {
                             "Whisper (local) — no model"
                         },
                         self.stt_configured,
+                        cx,
                     ))
+                    // ── Model selection ──────────────────
                     .child(
                         h_flex()
                             .gap_2()
                             .items_center()
                             .child(
-                                div()
-                                    .px_3()
-                                    .py_1()
-                                    .rounded_md()
-                                    .bg(cx.theme().primary)
-                                    .text_color(cx.theme().primary_foreground)
-                                    .cursor_pointer()
-                                    .text_sm()
-                                    .id("browse-model")
+                                Button::new("browse-model")
+                                    .label("Browse Model\u{2026}")
+                                    .primary()
+                                    .compact()
                                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                         this.open_model_dialog(window, cx);
-                                    }))
-                                    .child(SharedString::from("Browse Model…")),
+                                    })),
                             )
                             .child(if self.model_path.is_some() {
-                                div()
-                                    .px_3()
-                                    .py_1()
-                                    .rounded_md()
-                                    .bg(cx.theme().muted.opacity(0.3))
-                                    .text_color(cx.theme().muted_foreground)
-                                    .cursor_pointer()
-                                    .text_sm()
-                                    .id("clear-model")
+                                Button::new("clear-model")
+                                    .label("Clear")
+                                    .secondary()
+                                    .compact()
                                     .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
                                         this.model_path = None;
                                         this.stt_configured = false;
                                         if let Ok(mut p) = this.pipeline.lock() {
-                                            let new_stt: Box<dyn dictation::SttProvider> =
-                                                Box::new(WhisperProvider::new());
-                                            p.update_stt(new_stt);
+                                            let mut new_provider = WhisperProvider::new();
+                                            new_provider.set_language(&this.dictation_language);
+                                            p.update_stt(Box::new(new_provider));
                                         }
                                         cx.notify();
                                     }))
-                                    .child(SharedString::from("Clear"))
                                     .into_any_element()
                             } else {
                                 div().into_any_element()
                             })
                             .child(
-                                div()
-                                    .flex_1()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .text_xs()
-                                    .child(SharedString::from(
-                                        self.model_path
-                                            .as_deref()
-                                            .unwrap_or("GGML model file (.bin)"),
-                                    )),
+                                Label::new(
+                                    self.model_path
+                                        .as_deref()
+                                        .unwrap_or("GGML model file (.bin)"),
+                                )
+                                .flex_1()
+                                .text_color(muted)
+                                .text_xs(),
                             ),
                     )
-                    .child(StatusRow::new(
+                    // ── Translation Provider status ──────
+                    .child(status_row(
                         "Translation Provider",
                         if self.translator_configured {
                             "DeepSeek — API key set"
@@ -1251,91 +1027,117 @@ impl RootView {
                             "DeepSeek — no API key"
                         },
                         self.translator_configured,
+                        cx,
                     ))
-                    // ── Change Password / Clear Secrets ─────────
+                    // ── Change Password / Clear Secrets ──
                     .child(
                         h_flex()
                             .gap_2()
                             .child(
-                                div()
-                                    .px_3()
-                                    .py_1()
-                                    .rounded_md()
-                                    .border_1()
-                                    .border_color(cx.theme().border)
-                                    .bg(cx.theme().muted.opacity(0.1))
-                                    .text_color(cx.theme().muted_foreground)
-                                    .cursor_pointer()
-                                    .text_sm()
-                                    .id("change-password")
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
-                                        // Placeholder for change-password action.
-                                        // Full implementation requires a sub-form;
-                                        // for now, just log that it was clicked.
+                                Button::new("change-password")
+                                    .label("Change Password\u{2026}")
+                                    .secondary()
+                                    .compact()
+                                    .on_click(cx.listener(|_this, _: &ClickEvent, _window, cx| {
                                         info!("Change Password clicked");
                                         cx.notify();
-                                    }))
-                                    .child(SharedString::from("Change Password\u{2026}")),
+                                    })),
                             )
                             .child(
-                                div()
-                                    .px_3()
-                                    .py_1()
-                                    .rounded_md()
-                                    .border_1()
-                                    .border_color(cx.theme().danger.opacity(0.5))
-                                    .text_color(cx.theme().danger)
-                                    .cursor_pointer()
-                                    .text_sm()
-                                    .id("clear-secrets")
+                                Button::new("clear-secrets")
+                                    .label("Clear Secrets")
+                                    .danger()
+                                    .compact()
                                     .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
                                         info!("Clear Secrets clicked");
                                         this.api_key.clear();
                                         this.translator_configured = false;
                                         if let Ok(mut p) = this.pipeline.lock() {
-                                            let mut translator = DeepseekProvider::new();
+                                            let translator = DeepseekProvider::new();
                                             p.update_translator(Box::new(translator));
                                         }
                                         this.settings_writer.mark_dirty();
                                         cx.notify();
-                                    }))
-                                    .child(SharedString::from("Clear Secrets")),
+                                    })),
                             ),
                     )
+                    // ── Start/Stop Dictation ─────────────
                     .child({
-                        let btn_label = dictation_label.to_string();
                         let is_running = self.is_dictating;
-                        div()
-                            .w_full()
-                            .px_3()
-                            .py_2()
-                            .mt_1()
-                            .rounded_md()
-                            .text_center()
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .bg(if is_running {
-                                cx.theme().danger
-                            } else {
-                                cx.theme().primary
-                            })
-                            .text_color(if is_running {
-                                cx.theme().danger_foreground
-                            } else {
-                                cx.theme().primary_foreground
-                            })
-                            .cursor_pointer()
-                            .id(if is_running { "stop" } else { "start" })
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
-                                this.is_dictating = !this.is_dictating;
-                                if let Ok(mut p) = this.pipeline.lock() {
-                                    p.set_paused(!this.is_dictating);
-                                }
-                                cx.notify();
-                            }))
-                            .child(SharedString::from(btn_label))
+                        if is_running {
+                            Button::new("stop")
+                                .label("Stop Dictation")
+                                .danger()
+                                .w_full()
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                                    this.is_dictating = false;
+                                    if let Ok(mut p) = this.pipeline.lock() {
+                                        p.set_paused(true);
+                                    }
+                                    cx.notify();
+                                }))
+                                .into_any_element()
+                        } else {
+                            Button::new("start")
+                                .label("Start Dictation")
+                                .primary()
+                                .w_full()
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                                    this.is_dictating = true;
+                                    if let Ok(mut p) = this.pipeline.lock() {
+                                        p.set_paused(false);
+                                    }
+                                    cx.notify();
+                                }))
+                                .into_any_element()
+                        }
                     }),
             )
     }
+}
+
+/// Helper: render a labeled settings input row with a gpui-component Input.
+fn settings_input_row(label: &str, input: &Entity<InputState>, cx: &mut App) -> impl IntoElement {
+    h_flex()
+        .items_center()
+        .py_1()
+        .gap_2()
+        .child(
+            Label::new(label)
+                .text_color(cx.theme().muted_foreground)
+                .text_sm()
+                .flex_shrink_0()
+                .w(px(160.0)),
+        )
+        .child(Input::new(input).small().flex_1())
+}
+
+/// Helper: render a status row with label.
+fn status_row(label: &str, value: &str, is_ok: bool, cx: &mut App) -> impl IntoElement {
+    let status_color = if is_ok {
+        cx.theme().success
+    } else {
+        cx.theme().danger
+    };
+
+    h_flex()
+        .items_center()
+        .py_1()
+        .gap_2()
+        .child(
+            Label::new(label)
+                .text_color(cx.theme().muted_foreground)
+                .text_sm()
+                .flex_shrink_0()
+                .w(px(160.0)),
+        )
+        .child(
+            Label::new(value)
+                .text_color(status_color)
+                .flex_1()
+                .px_3()
+                .py_1(),
+        )
 }
 
 impl Focusable for RootView {
@@ -1380,6 +1182,7 @@ fn main() {
         silence_threshold_secs: settings_file.silence_threshold_secs,
         vad_sensitivity: settings_file.vad_sensitivity,
         osc_target: settings_file.osc_target,
+        dictation_language: settings_file.dictation_language.clone(),
         target_language: settings_file.target_language.clone(),
         ui_locale: settings_file.ui_locale.clone(),
         log_level: settings_file.log_level,
@@ -1387,10 +1190,11 @@ fn main() {
     };
 
     info!(
-        "Settings: silence_threshold={:.1}s, vad_sensitivity={:.2}, osc_target={}, target_lang={}, locale={}, has_secrets={}",
+        "Settings: silence_threshold={:.1}s, vad_sensitivity={:.2}, osc_target={}, dict_lang={}, target_lang={}, locale={}, has_secrets={}",
         app_settings.silence_threshold_secs,
         app_settings.vad_sensitivity,
         app_settings.osc_target,
+        app_settings.dictation_language,
         app_settings.target_language,
         app_settings.ui_locale,
         has_encrypted_secrets,
@@ -1408,7 +1212,9 @@ fn main() {
         .map(|s| s.to_string())
         .collect();
 
-    let stt: Box<dyn dictation::SttProvider> = Box::new(WhisperProvider::new());
+    let mut stt_provider = WhisperProvider::new();
+    stt_provider.set_language(&app_settings.dictation_language);
+    let stt: Box<dyn dictation::SttProvider> = Box::new(stt_provider);
     let translator: Box<dyn translation::TranslationProvider> = Box::new(DeepseekProvider::new());
 
     let osc_client = OscClient::new(app_settings.osc_target).expect("Failed to create OSC client");
@@ -1445,10 +1251,35 @@ fn main() {
                 .spawn(move || {
                     info!("Audio pipeline thread started");
                     loop {
-                        match chunk_rx.recv() {
+                        // Use recv_timeout so we can detect when the audio
+                        // capture stream stops producing chunks (e.g., the
+                        // device was suspended or the system audio daemon
+                        // paused the stream).  Without this, the thread
+                        // would block silently forever and the VAD scores
+                        // would simply stop appearing in the log.
+                        match chunk_rx.recv_timeout(Duration::from_secs(5)) {
                             Ok(chunk) => {
-                                let mut p = pipeline_clone.lock().expect("pipeline mutex poisoned");
-                                let events = p.feed_audio(&chunk);
+                                // Phase 1: ingest audio + VAD chunking (fast,
+                                // under the pipeline lock).
+                                let (mut events, finalize_req) = {
+                                    let mut p = pipeline_clone
+                                        .lock()
+                                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                    let out = p.feed_audio(&chunk);
+                                    (out.events, out.finalize)
+                                };
+
+                                // Phase 2: blocking STT + translation + OSC.
+                                // No lock is held here, so the UI thread can
+                                // still update settings while this runs.
+                                if let Some(req) = finalize_req {
+                                    let outcome = pipeline::run_finalize(req);
+                                    let mut p = pipeline_clone
+                                        .lock()
+                                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                    events.extend(p.complete_finalize(outcome));
+                                }
+
                                 if !events.is_empty() {
                                     for event in &events {
                                         match event {
@@ -1476,10 +1307,21 @@ fn main() {
                                             }
                                         }
                                     }
+                                    // Sent outside the pipeline lock so a full
+                                    // event channel can never deadlock the
+                                    // pipeline thread.
                                     let _ = event_tx.send(events);
                                 }
                             }
-                            Err(_) => {
+                            Err(mpsc::RecvTimeoutError::Timeout) => {
+                                warn!(
+                                    "Audio pipeline: no audio chunk received for 5 s — \
+                                     the capture stream may have stopped"
+                                );
+                                // Continue looping; if the stream resumes we'll
+                                // pick up where we left off.
+                            }
+                            Err(mpsc::RecvTimeoutError::Disconnected) => {
                                 info!("Audio capture channel closed; pipeline thread exiting");
                                 break;
                             }
@@ -1506,48 +1348,24 @@ fn main() {
                 let pipeline_ref = Arc::clone(&pipeline);
                 let locales = available_locales.clone();
 
-                let view = cx.new(move |cx| RootView {
-                    silence_threshold_secs: format!("{:.1}", app_settings.silence_threshold_secs),
-                    vad_sensitivity: format!("{:.2}", app_settings.vad_sensitivity),
-                    osc_target: app_settings.osc_target.to_string(),
-                    target_language: app_settings.target_language.clone(),
-                    ui_locale: app_settings.ui_locale.clone(),
-                    api_key: String::new(),
-                    model_path: None,
-                    available_locales: locales,
-
-                    // Password / Encryption
-                    encryption_password: None,
-                    password_prompt_mode: prompt_mode,
-                    prompt_password: String::new(),
-                    prompt_error: None,
-                    has_encrypted_secrets,
-
-                    // Settings file writer
-                    settings_writer: DebouncedWriter::new(),
-
-                    // UI State
-                    current_page: CurrentPage::PasswordPrompt,
-                    focused_field: ActiveField::None,
-                    focus_handle: cx.focus_handle(),
-                    translated_text: None,
-                    source_text: None,
-                    translation_error: None,
-                    stt_error: None,
-                    osc_unreachable: false,
-                    pipeline_state: PipelineState::Idle,
-                    is_dictating: false,
-                    stt_configured: false,
-                    translator_configured: false,
-                    history: Vec::new(),
-                    pipeline: pipeline_ref,
-                    event_rx: Some(event_rx),
-                    pending_model_rx: None,
+                let view = cx.new(|cx| {
+                    RootView::new(
+                        window,
+                        cx,
+                        &app_settings,
+                        prompt_mode,
+                        has_encrypted_secrets,
+                        locales,
+                        pipeline_ref,
+                        event_rx,
+                    )
                 });
 
                 // Start with the pipeline paused — user clicks Start Dictation to begin.
                 {
-                    let mut p = pipeline.lock().expect("pipeline mutex poisoned");
+                    let mut p = pipeline
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
                     p.set_paused(true);
                 }
 

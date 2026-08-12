@@ -8,7 +8,7 @@
 use gpui::{
     div, px, App, FontWeight, IntoElement, ParentElement, RenderOnce, SharedString, Styled, Window,
 };
-use gpui_component::{h_flex, v_flex, ActiveTheme as _};
+use gpui_component::{h_flex, label::Label, v_flex, ActiveTheme as _};
 
 use super::history::HistoryList;
 
@@ -65,11 +65,10 @@ impl RenderOnce for DisplayPanel {
                     .bg(surface.opacity(0.4))
                     // Header
                     .child(
-                        div()
+                        Label::new("Translated")
                             .text_sm()
                             .text_color(muted)
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(SharedString::from("Translated")),
+                            .font_weight(FontWeight::MEDIUM),
                     )
                     // Translated text output
                     .child(
@@ -113,18 +112,17 @@ impl RenderOnce for DisplayPanel {
                                 },
                             ))
                             .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(if props.osc_unreachable {
-                                        destructive
-                                    } else {
-                                        success
-                                    })
-                                    .child(SharedString::from(if props.osc_unreachable {
-                                        "VRChat unreachable — check that VRChat is running"
-                                    } else {
-                                        "VRChat reachable"
-                                    })),
+                                Label::new(if props.osc_unreachable {
+                                    "VRChat unreachable — check that VRChat is running"
+                                } else {
+                                    "VRChat reachable"
+                                })
+                                .text_xs()
+                                .text_color(if props.osc_unreachable {
+                                    destructive
+                                } else {
+                                    success
+                                }),
                             ),
                     )
                     // Source text
@@ -132,10 +130,9 @@ impl RenderOnce for DisplayPanel {
                         v_flex()
                             .gap_1()
                             .child(
-                                div()
+                                Label::new("Source")
                                     .text_xs()
-                                    .text_color(muted.opacity(0.7))
-                                    .child(SharedString::from("Source")),
+                                    .text_color(muted.opacity(0.7)),
                             )
                             .child(
                                 div()
@@ -166,15 +163,16 @@ impl RenderOnce for DisplayPanel {
                             .items_center()
                             .justify_between()
                             .child(
-                                div()
+                                Label::new("History (last 5)")
                                     .text_sm()
                                     .text_color(muted)
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child(SharedString::from("History (last 5)")),
+                                    .font_weight(FontWeight::MEDIUM),
                             )
-                            .child(div().text_xs().text_color(muted.opacity(0.5)).child(
-                                SharedString::from(format!("{} entries", props.history.len())),
-                            )),
+                            .child(
+                                Label::new(format!("{} entries", props.history.len()))
+                                    .text_xs()
+                                    .text_color(muted.opacity(0.5)),
+                            ),
                     )
                     // History list
                     .child(div().flex_1().child(HistoryList::new(props.history))),

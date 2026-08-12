@@ -807,7 +807,7 @@ fn high_vad_sensitivity_suppresses_detection() {
     pipeline.set_vad_sensitivity(0.99);
 
     // Feed voice-like signal.
-    let events = pipeline.feed_audio(&voice_signal(16000));
+    let events = pipeline.feed_audio(&voice_signal(16000)).events;
 
     // Should NOT transition to Listening (no voice detection).
     let went_listening = events.iter().any(|e| {
@@ -835,7 +835,7 @@ fn low_vad_sensitivity_increases_detection() {
     pipeline.set_vad_sensitivity(0.0);
 
     // Feed voice-like signal.
-    let events = pipeline.feed_audio(&voice_signal(16000));
+    let events = pipeline.feed_audio(&voice_signal(16000)).events;
 
     // With sensitivity 0.0, should transition to Listening.
     let went_listening = events.iter().any(|e| {

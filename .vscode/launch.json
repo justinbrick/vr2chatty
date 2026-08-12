@@ -4,10 +4,11 @@
         {
             "type": "lldb",
             "request": "launch",
-            "name": "Debug vr2chatty",
+            "name": "Debug vr2chatty (cargo dev)",
             "cargo": {
                 "args": [
                     "build",
+                    "--profile=dev",
                     "--bin=vr2chatty",
                     "--package=vr2chatty"
                 ],
@@ -16,8 +17,29 @@
                     "kind": "bin"
                 }
             },
+            "sourceLanguages": [
+                "rust"
+            ],
             "args": [],
             "cwd": "${workspaceFolder}",
+            "env": {
+                "RUST_BACKTRACE": "1"
+            },
+            "envFile": "${workspaceFolder}/.env"
+        },
+        {
+            "type": "lldb",
+            "request": "launch",
+            "name": "Debug vr2chatty (target/debug)",
+            "program": "${workspaceFolder}/target/debug/vr2chatty",
+            "sourceLanguages": [
+                "rust"
+            ],
+            "args": [],
+            "cwd": "${workspaceFolder}",
+            "env": {
+                "RUST_BACKTRACE": "1"
+            },
             "envFile": "${workspaceFolder}/.env"
         },
         {

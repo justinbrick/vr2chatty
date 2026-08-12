@@ -6,7 +6,7 @@
 use super::{SttError, SttProvider};
 use log::info;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::runtime::Handle;
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
@@ -23,9 +23,15 @@ const TRANSCRIPTION_TIMEOUT: Duration = Duration::from_secs(30);
 pub struct WhisperProvider {
     context: Option<Arc<WhisperContext>>,
     model_path: Option<PathBuf>,
+    /// ISO 639-1 language code for speech-to-text recognition.
+    /// Set via [`set_language`](WhisperProvider::set_language); defaults to `"en"`.
+    dictation_language: String,
     /// The Tokio runtime handle, captured at construction time so
     /// `spawn_blocking` + `timeout` work from any thread.
     runtime: Option<Handle>,
+    /// Serializes Whisper inference so a timed-out (zombie) transcription
+    /// can't run concurrently with the next one.
+    inference_gate: Arc<Mutex<()>>,
 }
 
 impl WhisperProvider {
@@ -45,7 +51,9 @@ impl WhisperProvider {
         Self {
             context: None,
             model_path: None,
+            dictation_language: "en".to_string(),
             runtime,
+            inference_gate: Arc::new(Mutex::new(())),
         }
     }
 
@@ -71,6 +79,20 @@ impl WhisperProvider {
         Ok(())
     }
 
+    /// Set the dictation language (ISO 639-1 code, e.g. `"en"`, `"zh"`).
+    ///
+    /// This is passed to Whisper as the `-l` / `--language` parameter,
+    /// allowing the model to optimize recognition for the given language.
+    /// Changes take effect on the next call to [`transcribe`](SttProvider::transcribe).
+    pub fn set_language(&mut self, lang: &str) {
+        self.dictation_language = lang.to_string();
+    }
+
+    /// Return the currently configured dictation language.
+    pub fn language(&self) -> &str {
+        &self.dictation_language
+    }
+
     /// Return the path to the currently loaded model, if any.
     pub fn model_path(&self) -> Option<&Path> {
         self.model_path.as_deref()
@@ -88,16 +110,22 @@ impl Default for WhisperProvider {
 async fn run_transcription(
     ctx: Arc<WhisperContext>,
     samples: Vec<f32>,
+    language: String,
+    gate: Arc<Mutex<()>>,
 ) -> Result<Result<Result<String, SttError>, tokio::task::JoinError>, tokio::time::error::Elapsed> {
     tokio::time::timeout(
         TRANSCRIPTION_TIMEOUT,
         tokio::task::spawn_blocking(move || {
+            // Hold the gate for the entire inference. If a previous
+            // transcription timed out, its blocking task is still running;
+            // this waits for it so only one Whisper inference runs at a time.
+            let _gate_guard = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let mut state = ctx.create_state().map_err(|e| {
                 SttError::InferenceFailed(format!("failed to create whisper state: {e:?}"))
             })?;
 
             let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 5 });
-            params.set_language(Some("en"));
+            params.set_language(Some(&language));
             params.set_print_special(false);
             params.set_print_progress(false);
             params.set_print_realtime(false);
@@ -149,7 +177,9 @@ impl SttProvider for WhisperProvider {
             )
         })?;
 
-        let result = handle.block_on(run_transcription(ctx, samples));
+        let language = self.dictation_language.clone();
+        let gate = Arc::clone(&self.inference_gate);
+        let result = handle.block_on(run_transcription(ctx, samples, language, gate));
 
         // Unwrap the three-layer Result: outer is timeout, middle is JoinHandle,
         // inner is the transcription result.
@@ -253,5 +283,22 @@ mod tests {
     fn default_provider_is_unconfigured() {
         let provider = WhisperProvider::default();
         assert!(!provider.is_configured());
+    }
+
+    #[test]
+    fn language_defaults_to_en() {
+        let provider = WhisperProvider::new();
+        assert_eq!(provider.language(), "en");
+    }
+
+    #[test]
+    fn set_language_persists() {
+        let mut provider = WhisperProvider::new();
+        provider.set_language("zh");
+        assert_eq!(provider.language(), "zh");
+
+        // Set to another language.
+        provider.set_language("ja");
+        assert_eq!(provider.language(), "ja");
     }
 }

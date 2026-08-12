@@ -6,7 +6,7 @@ use gpui::{
     div, relative, App, FontWeight, IntoElement, ParentElement, RenderOnce, SharedString, Styled,
     Window,
 };
-use gpui_component::{h_flex, scroll::ScrollableElement, v_flex, ActiveTheme as _};
+use gpui_component::{h_flex, label::Label, scroll::ScrollableElement, v_flex, ActiveTheme as _};
 
 /// A single history entry row.
 #[derive(IntoElement)]
@@ -52,11 +52,10 @@ impl RenderOnce for HistoryEntry {
                     .gap_2()
                     .items_center()
                     .child(
-                        div()
+                        Label::new(format!("#{}", self.index))
                             .text_xs()
                             .text_color(muted)
-                            .flex_shrink_0()
-                            .child(SharedString::from(format!("#{}", self.index))),
+                            .flex_shrink_0(),
                     )
                     .child(
                         div()
@@ -72,11 +71,10 @@ impl RenderOnce for HistoryEntry {
                     .gap_2()
                     .items_start()
                     .child(
-                        div()
+                        Label::new("→")
                             .text_xs()
                             .text_color(muted)
-                            .flex_shrink_0()
-                            .child(SharedString::from("→")),
+                            .flex_shrink_0(),
                     )
                     .child(
                         div()
@@ -94,14 +92,12 @@ impl RenderOnce for HistoryEntry {
 #[derive(IntoElement)]
 pub struct HistoryList {
     entries: Vec<(SharedString, SharedString)>,
-    max_entries: usize,
 }
 
 impl HistoryList {
     pub fn new(entries: Vec<(SharedString, SharedString)>) -> Self {
         Self {
             entries,
-            max_entries: 5,
         }
     }
 }
@@ -116,9 +112,11 @@ impl RenderOnce for HistoryList {
                 .size_full()
                 .items_center()
                 .justify_center()
-                .child(div().text_sm().text_color(muted).child(SharedString::from(
-                    "No history yet — start dictating to see results",
-                )))
+                .child(
+                    Label::new("No history yet — start dictating to see results")
+                        .text_sm()
+                        .text_color(muted),
+                )
                 .into_any_element();
         }
 

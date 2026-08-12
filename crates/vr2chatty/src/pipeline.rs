@@ -9,6 +9,7 @@ use crate::dictation::SttProvider;
 use crate::osc::{OscClient, OscSendResult};
 use crate::translation::TranslationProvider;
 use log::{debug, info, warn};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// The VAD frame size expected by earshot (256 samples = 16 ms at 16 kHz).
@@ -21,6 +22,21 @@ const DEFAULT_VAD_SENSITIVITY: f32 = 0.5;
 /// Maximum continuous chunk duration before force-finalization.
 /// Prevents unbounded memory growth during continuous speech without pauses.
 const MAX_CHUNK_DURATION: Duration = Duration::from_secs(60);
+
+/// Minimum consecutive voice frames before transitioning to Listening.
+/// Rejects noise spikes — 5 frames = 80 ms at 16 kHz.
+const MIN_VOICE_FRAMES: usize = 5;
+
+/// Minimum consecutive silence frames before allowing the silence timer to
+/// advance toward finalization. Prevents VAD jitter (borderline scores near
+/// the threshold) from constantly resetting `last_speech_time`.
+/// 3 frames = 48 ms at 16 kHz.
+const MIN_SILENCE_FRAMES: usize = 3;
+
+/// Maximum time to linger in SilencePending before force-finalizing.
+/// If we've been silent this long but the VAD keeps producing borderline
+/// voice scores that prevent finalization, this watchdog forces it through.
+const MAX_SILENCE_PENDING_DURATION: Duration = Duration::from_secs(10);
 
 /// Events emitted by the pipeline when a chunk is finalized.
 #[derive(Debug, Clone)]
@@ -54,12 +70,50 @@ pub enum PipelineState {
     Finalizing,
 }
 
+/// A finalized audio chunk handed off for blocking processing.
+///
+/// The blocking STT/translation/OSC work runs outside the pipeline mutex,
+/// so the UI thread can still update settings while a chunk is being
+/// transcribed and translated.
+pub struct FinalizeRequest {
+    pub audio: Vec<f32>,
+    pub stt: Arc<dyn SttProvider>,
+    pub translator: Arc<dyn TranslationProvider>,
+    pub osc: Arc<Mutex<OscClient>>,
+    pub target_language: String,
+}
+
+/// Outcome of processing a [`FinalizeRequest`].
+#[derive(Debug)]
+pub enum FinalizeOutcome {
+    /// STT + translation + OSC all succeeded.
+    Completed {
+        translated: String,
+        source: String,
+        osc_result: OscSendResult,
+    },
+    /// STT succeeded but translation failed.
+    TranslationFailed { source: String, error: String },
+    /// Speech-to-text failed.
+    SttFailed { error: String },
+    /// STT returned an empty transcript; nothing to translate or send.
+    EmptyTranscript,
+}
+
+/// Result of feeding audio samples into the pipeline.
+pub struct FeedOutput {
+    /// Events produced while ingesting samples (state transitions).
+    pub events: Vec<PipelineEvent>,
+    /// A chunk ready for blocking finalization, if one was delimited.
+    pub finalize: Option<FinalizeRequest>,
+}
+
 /// Orchestrates the full dictation → translation → OSC pipeline with
 /// voice-activity-detection–based chunk delimiting.
 pub struct ChunkedPipeline {
-    stt: Box<dyn SttProvider>,
-    translator: Box<dyn TranslationProvider>,
-    osc: OscClient,
+    stt: Arc<dyn SttProvider>,
+    translator: Arc<dyn TranslationProvider>,
+    osc: Arc<Mutex<OscClient>>,
     /// Accumulated f32 audio samples for the current speech segment.
     audio_buffer: Vec<f32>,
     /// How long the user must be silent before the current chunk is finalized.
@@ -85,6 +139,14 @@ pub struct ChunkedPipeline {
     paused: bool,
     /// Configurable VAD sensitivity threshold (0.0–1.0). Lower = more sensitive.
     vad_sensitivity: f32,
+    /// Consecutive frames where voice was detected. Used for hysteresis to
+    /// prevent noise spikes from triggering a false Listening start.
+    consecutive_voice_frames: usize,
+    /// Consecutive frames where silence (non-voice) was detected. Used for
+    /// hysteresis to prevent VAD jitter from resetting the silence timer.
+    consecutive_silence_frames: usize,
+    /// When the pipeline entered SilencePending (for watchdog timeout).
+    silence_pending_since: Option<Instant>,
 }
 
 impl ChunkedPipeline {
@@ -98,9 +160,9 @@ impl ChunkedPipeline {
         osc: OscClient,
     ) -> Self {
         Self {
-            stt,
-            translator,
-            osc,
+            stt: Arc::from(stt),
+            translator: Arc::from(translator),
+            osc: Arc::new(Mutex::new(osc)),
             audio_buffer: Vec::new(),
             silence_duration: Duration::from_secs_f64(1.5),
             last_speech_time: None,
@@ -112,33 +174,63 @@ impl ChunkedPipeline {
             target_language: "en".to_string(),
             paused: false,
             vad_sensitivity: DEFAULT_VAD_SENSITIVITY,
+            consecutive_voice_frames: 0,
+            consecutive_silence_frames: 0,
+            silence_pending_since: None,
         }
     }
 
-    /// Feed raw PCM samples (16 kHz, mono, f32). Returns events when a
-    /// chunk is finalized after the silence threshold expires.
+    /// Feed raw PCM samples (16 kHz, mono, f32). Runs the VAD chunking
+    /// state machine and returns state-change events plus an optional
+    /// [`FinalizeRequest`] for the blocking STT → translation → OSC work.
     ///
-    /// # Panics
-    /// May panic if called without an active Tokio runtime (required by
-    /// the async translation backend).
-    pub fn feed_audio(&mut self, samples: &[f32]) -> Vec<PipelineEvent> {
+    /// Callers must process `finalize` *outside* the pipeline lock (see
+    /// [`run_finalize`]) and then call
+    /// [`complete_finalize`](ChunkedPipeline::complete_finalize) with the
+    /// outcome. This keeps the lock free during long transcription and
+    /// translation calls.
+    pub fn feed_audio(&mut self, samples: &[f32]) -> FeedOutput {
+        let mut events = Vec::new();
+
         // If paused, silently discard all audio — no processing, no events.
         if self.paused {
-            return Vec::new();
+            return FeedOutput {
+                events,
+                finalize: None,
+            };
         }
-
-        let mut events = Vec::new();
 
         // If we're still finalizing the previous chunk, buffer new audio
         // separately so it can start the next chunk cleanly.
+        //
+        // NOTE: In the current single-threaded architecture (the audio-
+        // pipeline thread performs the blocking finalization itself), this
+        // branch is normally never taken. It exists as a safeguard for
+        // future async/multi-threaded refactoring.
         if self.state == PipelineState::Finalizing {
             self.pending_audio.extend_from_slice(samples);
-            return events;
+            return FeedOutput {
+                events,
+                finalize: None,
+            };
         }
 
         // Accumulate samples into the VAD frame buffer, then process
         // complete 256-sample frames.
         self.vad_frame_buf.extend_from_slice(samples);
+
+        // Periodically log that audio is flowing (useful for diagnosing
+        // "stuck at Idle" issues — confirms the audio pipeline thread is
+        // alive and receiving data from the capture device).
+        debug!(
+            "feed_audio: {} samples ({:.1} s), state={:?}, vad_buf={}",
+            samples.len(),
+            samples.len() as f64 / 16_000.0,
+            self.state,
+            self.vad_frame_buf.len(),
+        );
+
+        let mut finalize = None;
 
         while self.vad_frame_buf.len() >= VAD_FRAME_SIZE {
             let frame: Vec<f32> = self.vad_frame_buf.drain(..VAD_FRAME_SIZE).collect();
@@ -149,33 +241,52 @@ impl ChunkedPipeline {
             debug!("VAD score: {vad_score:.3} — voice: {is_voice}");
 
             if is_voice {
-                // Voice detected: accumulate audio, update state.
-                if self.state == PipelineState::Idle {
-                    self.state = PipelineState::Listening;
-                    self.speech_start_time = Some(Instant::now());
-                    events.push(PipelineEvent::StateChanged {
-                        state: PipelineState::Listening,
-                    });
-                    info!("Pipeline: voice detected, starting new chunk");
-                }
+                self.consecutive_silence_frames = 0;
+                self.consecutive_voice_frames += 1;
 
-                if self.state == PipelineState::SilencePending {
-                    self.state = PipelineState::Listening;
-                    events.push(PipelineEvent::StateChanged {
-                        state: PipelineState::Listening,
-                    });
-                    info!("Pipeline: voice resumed, continuing chunk");
-                }
+                // Hysteresis: require MIN_VOICE_FRAMES consecutive voice
+                // frames before acting. Prevents noise spikes from
+                // triggering a false Listening start.
+                if self.consecutive_voice_frames >= MIN_VOICE_FRAMES {
+                    if self.state == PipelineState::Idle {
+                        self.state = PipelineState::Listening;
+                        self.speech_start_time = Some(Instant::now());
+                        events.push(PipelineEvent::StateChanged {
+                            state: PipelineState::Listening,
+                        });
+                        info!("Pipeline: voice detected, starting new chunk");
+                    }
 
-                self.last_speech_time = Some(Instant::now());
+                    if self.state == PipelineState::SilencePending {
+                        self.state = PipelineState::Listening;
+                        self.silence_pending_since = None;
+                        events.push(PipelineEvent::StateChanged {
+                            state: PipelineState::Listening,
+                        });
+                        info!("Pipeline: voice resumed, continuing chunk");
+                    }
+
+                    self.last_speech_time = Some(Instant::now());
+                }
                 self.audio_buffer.extend_from_slice(&frame);
             } else {
+                self.consecutive_voice_frames = 0;
+                self.consecutive_silence_frames += 1;
+
                 // No voice: always accumulate audio (we don't want gaps in
                 // the recorded chunk). Check if we should finalize.
                 if self.state == PipelineState::Listening
                     || self.state == PipelineState::SilencePending
                 {
                     self.audio_buffer.extend_from_slice(&frame);
+
+                    // Hysteresis: only allow the silence timer to advance
+                    // toward finalization once we have enough consecutive
+                    // silence frames. This prevents VAD jitter (borderline
+                    // scores) from constantly resetting last_speech_time.
+                    if self.consecutive_silence_frames < MIN_SILENCE_FRAMES {
+                        continue;
+                    }
 
                     // Check if silence threshold has been exceeded.
                     if let Some(last_time) = self.last_speech_time {
@@ -189,11 +300,15 @@ impl ChunkedPipeline {
                             // gives a one-frame grace period to avoid
                             // spurious finalization.
                             self.state = PipelineState::SilencePending;
+                            self.silence_pending_since = Some(Instant::now());
                         } else if self.state == PipelineState::SilencePending
                             && silence_elapsed >= self.silence_duration
                         {
                             // Confirmed: silence has lasted long enough.
-                            self.finalize_chunk(&mut events);
+                            if let Some(req) = self.begin_finalize(&mut events) {
+                                finalize = Some(req);
+                                break;
+                            }
                         }
                     } else {
                         // Invariant broken: last_speech_time should always be
@@ -204,7 +319,10 @@ impl ChunkedPipeline {
                              force-finalizing to recover",
                             self.state
                         );
-                        self.finalize_chunk(&mut events);
+                        if let Some(req) = self.begin_finalize(&mut events) {
+                            finalize = Some(req);
+                            break;
+                        }
                     }
                 } else {
                     // Idle state with no voice: discard old audio to keep
@@ -220,8 +338,9 @@ impl ChunkedPipeline {
                 }
             }
 
-            // Check for max chunk duration (continuous speech or prolonged
-            // silence-pending without finalization).
+            // ── Watchdog: max chunk duration ────────────────────────
+            // Force-finalize if the chunk has been open too long (e.g.,
+            // continuous speech without pauses).
             if self.state == PipelineState::Listening || self.state == PipelineState::SilencePending
             {
                 if let Some(start) = self.speech_start_time {
@@ -231,7 +350,11 @@ impl ChunkedPipeline {
                             MAX_CHUNK_DURATION.as_secs(),
                             self.state
                         );
-                        self.finalize_chunk(&mut events);
+                        if let Some(req) = self.begin_finalize(&mut events) {
+                            finalize = Some(req);
+                            break;
+                        }
+                        continue;
                     }
                 } else {
                     // Invariant broken: speech_start_time should always be Some
@@ -241,19 +364,46 @@ impl ChunkedPipeline {
                          force-finalizing to recover",
                         self.state
                     );
-                    self.finalize_chunk(&mut events);
+                    if let Some(req) = self.begin_finalize(&mut events) {
+                        finalize = Some(req);
+                        break;
+                    }
+                }
+            }
+
+            // ── Watchdog: stuck in SilencePending ───────────────────
+            // If the pipeline has been in SilencePending for too long
+            // (e.g., VAD jitter keeps producing borderline voice scores
+            // below MIN_VOICE_FRAMES but above the sensitivity threshold,
+            // preventing finalization), force-finalize anyway.
+            if self.state == PipelineState::SilencePending {
+                if let Some(pending_since) = self.silence_pending_since {
+                    if pending_since.elapsed() >= MAX_SILENCE_PENDING_DURATION {
+                        warn!(
+                            "Pipeline: stuck in SilencePending for {} s, force-finalizing",
+                            MAX_SILENCE_PENDING_DURATION.as_secs()
+                        );
+                        if let Some(req) = self.begin_finalize(&mut events) {
+                            finalize = Some(req);
+                            break;
+                        }
+                        continue;
+                    }
                 }
             }
         }
 
-        events
+        FeedOutput { events, finalize }
     }
 
-    /// Finalize the current chunk: transcribe, translate, and send via OSC.
-    fn finalize_chunk(&mut self, events: &mut Vec<PipelineEvent>) {
+    /// Begin finalizing the current chunk: take the accumulated audio and
+    /// snapshot the providers needed for the blocking work. Returns the
+    /// chunk to process, or `None` if the buffer is empty (in which case
+    /// chunk state has already been reset).
+    fn begin_finalize(&mut self, events: &mut Vec<PipelineEvent>) -> Option<FinalizeRequest> {
         if self.audio_buffer.is_empty() {
-            self.reset_chunk_state();
-            return;
+            self.reset_chunk_state(events);
+            return None;
         }
 
         self.state = PipelineState::Finalizing;
@@ -267,76 +417,73 @@ impl ChunkedPipeline {
             self.audio_buffer.len() as f64 / 16_000.0
         );
 
-        // Take ownership of the current buffer and reset for the next chunk.
         let chunk_audio = std::mem::take(&mut self.audio_buffer);
 
-        // ── Step 1: Dictation ──────────────────────────────────────
-        let transcript = match self.stt.transcribe(&chunk_audio) {
-            Ok(text) => {
-                let trimmed = text.trim().to_string();
-                if trimmed.is_empty() {
-                    info!("Pipeline: STT returned empty transcript, skipping translation");
-                    self.reset_chunk_state();
-                    return;
-                }
-                trimmed
-            }
-            Err(e) => {
-                let err_msg = format!("{:?}", e);
-                warn!("Pipeline: STT failed: {err_msg}");
-                events.push(PipelineEvent::SttFailed { error: err_msg });
-                self.reset_chunk_state();
-                return;
-            }
-        };
+        Some(FinalizeRequest {
+            audio: chunk_audio,
+            stt: Arc::clone(&self.stt),
+            translator: Arc::clone(&self.translator),
+            osc: Arc::clone(&self.osc),
+            target_language: self.target_language.clone(),
+        })
+    }
 
-        info!("Pipeline: transcript = \"{}\"", transcript);
-
-        // ── Step 2: Translation ────────────────────────────────────
-        let translated = match self
-            .translator
-            .translate(&transcript, &self.target_language)
-        {
-            Ok(text) => text,
-            Err(e) => {
-                let err_msg = format!("{:?}", e);
-                warn!("Pipeline: translation failed: {err_msg}");
-                events.push(PipelineEvent::TranslationFailed {
-                    source: transcript,
-                    error: err_msg,
+    /// Apply the result of a finalized chunk and reset chunk-level state.
+    ///
+    /// Called after [`run_finalize`] completes, again under the pipeline lock.
+    pub fn complete_finalize(&mut self, outcome: FinalizeOutcome) -> Vec<PipelineEvent> {
+        let mut events = Vec::new();
+        match outcome {
+            FinalizeOutcome::Completed {
+                translated,
+                source,
+                osc_result,
+            } => {
+                events.push(PipelineEvent::ChunkFinalized {
+                    translated,
+                    source,
+                    osc_result,
                 });
-                self.reset_chunk_state();
-                return;
             }
-        };
-
-        info!("Pipeline: translation = \"{}\"", translated);
-
-        // ── Step 3: OSC Send ───────────────────────────────────────
-        // Combine translated text on top, source text on the line below.
-        let combined = format!("{}\n{}", translated, transcript);
-        let osc_result = self.osc.send_chatbox(&combined);
-
-        debug!("Pipeline: OSC result = {:?}", osc_result);
-
-        events.push(PipelineEvent::ChunkFinalized {
-            translated: translated.clone(),
-            source: transcript,
-            osc_result,
-        });
-
-        self.reset_chunk_state();
+            FinalizeOutcome::TranslationFailed { source, error } => {
+                events.push(PipelineEvent::TranslationFailed { source, error });
+            }
+            FinalizeOutcome::SttFailed { error } => {
+                events.push(PipelineEvent::SttFailed { error });
+            }
+            FinalizeOutcome::EmptyTranscript => {
+                info!("Pipeline: STT returned empty transcript — no events emitted");
+            }
+        }
+        self.reset_chunk_state(&mut events);
+        events
     }
 
     /// Reset chunk-level state, preserving pipeline configuration.
-    /// Merges any audio that arrived during finalization into the new buffer.
-    fn reset_chunk_state(&mut self) {
-        // Move pending audio (captured during finalization) into the
-        // audio buffer for the next chunk.
-        self.audio_buffer = std::mem::take(&mut self.pending_audio);
+    ///
+    /// Clears the audio buffer, resets the VAD detector, and transitions
+    /// back to `Idle`. A [`PipelineEvent::StateChanged`] to `Idle` is
+    /// emitted so the UI can reflect the transition.
+    fn reset_chunk_state(&mut self, events: &mut Vec<PipelineEvent>) {
+        self.audio_buffer.clear();
         self.last_speech_time = None;
         self.speech_start_time = None;
         self.state = PipelineState::Idle;
+        events.push(PipelineEvent::StateChanged {
+            state: PipelineState::Idle,
+        });
+        info!("Pipeline state: Idle (reset after chunk)");
+        self.consecutive_voice_frames = 0;
+        self.consecutive_silence_frames = 0;
+        self.silence_pending_since = None;
+        // Reset the neural VAD detector's internal state so residual
+        // activations from the previous chunk don't bleed into the next
+        // one.
+        self.vad.reset();
+        // Preserve frames that arrived after the chunk was delimited (they
+        // seed the next chunk), plus audio buffered while finalizing.
+        self.vad_frame_buf
+            .extend(std::mem::take(&mut self.pending_audio));
     }
 
     /// Set the silence threshold in seconds. After the user stops
@@ -352,7 +499,7 @@ impl ChunkedPipeline {
     /// instance before the swap takes effect.
     pub fn update_stt(&mut self, provider: Box<dyn SttProvider>) {
         info!("Pipeline: STT provider changed to {}", provider.name());
-        self.stt = provider;
+        self.stt = Arc::from(provider);
     }
 
     /// Replace the translation provider.
@@ -361,13 +508,16 @@ impl ChunkedPipeline {
             "Pipeline: translation provider changed to {}",
             provider.name()
         );
-        self.translator = provider;
+        self.translator = Arc::from(provider);
     }
 
     /// Update the OSC target address.
     pub fn update_osc_target(&mut self, target: std::net::SocketAddr) {
         info!("Pipeline: OSC target updated to {}", target);
-        self.osc.update_target(target);
+        match self.osc.lock() {
+            Ok(mut osc) => osc.update_target(target),
+            Err(_) => warn!("Pipeline: OSC client lock poisoned — target not updated"),
+        }
     }
 
     /// Return the current pipeline state.
@@ -435,7 +585,10 @@ impl ChunkedPipeline {
                 state: PipelineState::Listening,
             });
             self.last_speech_time = Some(Instant::now());
-            self.finalize_chunk(events);
+            if let Some(req) = self.begin_finalize(events) {
+                let outcome = run_finalize(req);
+                events.extend(self.complete_finalize(outcome));
+            }
         }
     }
 
@@ -453,6 +606,60 @@ impl ChunkedPipeline {
     pub fn reset_vad(&mut self) {
         self.vad.reset();
         self.vad_frame_buf.clear();
+    }
+}
+
+/// Perform the blocking STT → translation → OSC work for a finalized chunk.
+///
+/// This runs *outside* the pipeline mutex so that settings updates and other
+/// UI operations don't block behind long transcription/translation calls.
+pub fn run_finalize(req: FinalizeRequest) -> FinalizeOutcome {
+    let transcript = match req.stt.transcribe(&req.audio) {
+        Ok(text) => {
+            let trimmed = text.trim().to_string();
+            if trimmed.is_empty() {
+                info!("Pipeline: STT returned empty transcript, skipping translation");
+                return FinalizeOutcome::EmptyTranscript;
+            }
+            trimmed
+        }
+        Err(e) => {
+            let err_msg = format!("{:?}", e);
+            warn!("Pipeline: STT failed: {err_msg}");
+            return FinalizeOutcome::SttFailed { error: err_msg };
+        }
+    };
+
+    info!("Pipeline: transcript = \"{}\"", transcript);
+
+    let translated = match req.translator.translate(&transcript, &req.target_language) {
+        Ok(text) => text,
+        Err(e) => {
+            let err_msg = format!("{:?}", e);
+            warn!("Pipeline: translation failed: {err_msg}");
+            return FinalizeOutcome::TranslationFailed {
+                source: transcript,
+                error: err_msg,
+            };
+        }
+    };
+
+    info!("Pipeline: translation = \"{}\"", translated);
+
+    let combined = format!("{}\n{}", translated, transcript);
+    let osc_result = match req.osc.lock() {
+        Ok(osc) => osc.send_chatbox(&combined),
+        Err(_) => OscSendResult::Unreachable {
+            reason: "OSC client mutex poisoned".into(),
+        },
+    };
+
+    debug!("Pipeline: OSC result = {:?}", osc_result);
+
+    FinalizeOutcome::Completed {
+        translated: translated.clone(),
+        source: transcript,
+        osc_result,
     }
 }
 
@@ -642,9 +849,9 @@ mod tests {
     fn silence_only_produces_no_events() {
         let mut p = make_pipeline();
         // Feed several seconds of silence; nothing should happen.
-        let events = p.feed_audio(&silence(16000 * 5)); // 5 seconds
-                                                        // Silence-only may produce StateChanged events to Idle,
-                                                        // but should not produce any chunk finalization events.
+        let events = p.feed_audio(&silence(16000 * 5)).events; // 5 seconds
+                                                               // Silence-only may produce StateChanged events to Idle,
+                                                               // but should not produce any chunk finalization events.
         let has_finalization = events.iter().any(|e| {
             matches!(
                 e,
@@ -659,7 +866,7 @@ mod tests {
     #[test]
     fn empty_feed_produces_no_events() {
         let mut p = make_pipeline();
-        let events = p.feed_audio(&[]);
+        let events = p.feed_audio(&[]).events;
         assert!(events.is_empty());
     }
 

@@ -11,7 +11,7 @@ tags:
 - ai
 - settings
 - encryption
-version: 1.1.0
+version: 1.2.0
 dependencies: []
 requires_implementation: null
 ---
@@ -120,13 +120,39 @@ The application displays both the translated text and the original source text i
 
 The application provides a mechanism for contributors to translate the user interface into additional languages without modifying application source code.
 
-!group.ui-localization.format:
-- The application MUST define a localization data format that maps UI string keys to localized text values on a per-locale basis.
+!group.ui-localization.system-locale:
+- On first run (when no UI locale has been explicitly set by the user), the application MUST attempt to detect the user's system locale and use it as the default UI locale.
+- The application MUST detect the system locale by inspecting the `LANG` environment variable on Unix systems, falling back to `LC_ALL` and `LC_MESSAGES` if `LANG` is unset or empty.
+- The application MUST map recognized POSIX locale strings (e.g., `en_US.UTF-8`, `zh_CN`) to BCP 47 language tags (e.g., `en-US`, `zh-CN`).
+- If the system locale cannot be determined, or if the detected locale maps to a language that the application does not yet support, the application MUST fall back to `en-US` as the default UI locale.
+- Once the user explicitly selects a UI locale in the settings, the user's choice MUST take precedence over the system locale and MUST be persisted to disk.
 - The localization format MUST be human-readable and editable with a plain-text editor.
 - The application MUST load locale-specific UI strings from localization data files rather than hard-coding them in the application source.
 - The application MUST allow the user to select their preferred UI locale at runtime.
 - The application SHOULD fall back to a default locale (English) when a requested locale has missing translations.
 - The application MUST document the chosen localization format and the process for contributors to add a new locale.
+
+### Concept: Language Configuration
+
+The application distinguishes between two language settings: the *dictation language* (the language the user is speaking, used by the speech-to-text provider) and the *target language* (the language into which dictated text is translated).
+
+!group.language-configuration.source-language:
+- The application MUST provide a user-facing setting for the dictation (source) language, identified by an ISO 639-1 language code (e.g., `"en"`, `"zh"`, `"ja"`).
+- The dictation language setting MUST be persisted to disk as part of the settings file.
+- The dictation language MUST default to `"en"` (English) when no explicit value has been set.
+- The application MUST pass the configured dictation language to the active speech-to-text provider so it can optimize recognition for the given language (equivalent to whisper.cpp's `-l` / `--language` flag).
+- If the speech-to-text provider does not support the configured dictation language, the application SHOULD log a warning and the provider MAY fall back to its default behavior.
+
+!group.language-configuration.target-language:
+- The application MUST provide a user-facing setting for the target (translation) language, identified by an ISO 639-1 language code.
+- The target language setting MUST be persisted to disk as part of the settings file.
+- The target language MUST default to `"en"` (English) when no explicit value has been set.
+- The application MUST pass the configured target language to the active translation provider when requesting translations.
+
+!group.language-configuration.ui:
+- The application MUST allow the user to change both the dictation language and the target language through the settings UI.
+- Changes to language settings MUST take effect immediately for subsequent dictation and translation operations; in-flight chunks MAY complete with the previously configured language.
+- The application SHOULD provide a dropdown or selection list of supported languages rather than requiring the user to type a language code manually.
 
 ### Concept: Settings Persistence
 

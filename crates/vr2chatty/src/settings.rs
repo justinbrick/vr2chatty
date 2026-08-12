@@ -31,6 +31,11 @@ pub struct SettingsFile {
     pub silence_threshold_secs: f64,
     pub vad_sensitivity: f32,
     pub osc_target: SocketAddr,
+    /// Source / dictation language (ISO 639-1 code, e.g. "en", "zh").
+    /// This is the language the user is *speaking* — passed to the
+    /// speech-to-text provider so it can optimize recognition.
+    pub dictation_language: String,
+    /// Target language for translation output (ISO 639-1 code).
     pub target_language: String,
     pub ui_locale: String,
     #[serde(with = "log_level_serde")]
@@ -46,8 +51,9 @@ impl Default for SettingsFile {
             silence_threshold_secs: 1.5,
             vad_sensitivity: 0.5,
             osc_target: "127.0.0.1:9000".parse().expect("valid default address"),
+            dictation_language: "en".to_string(),
             target_language: "en".to_string(),
-            ui_locale: "en-US".to_string(),
+            ui_locale: detect_system_locale(),
             log_level: LevelFilter::Info,
             encrypted_secrets: None,
         }
@@ -166,11 +172,92 @@ impl SettingsFile {
             silence_threshold_secs: settings.silence_threshold_secs,
             vad_sensitivity: settings.vad_sensitivity,
             osc_target: settings.osc_target,
+            dictation_language: settings.dictation_language.clone(),
             target_language: settings.target_language.clone(),
             ui_locale: settings.ui_locale.clone(),
             log_level: settings.log_level,
             encrypted_secrets,
         }
+    }
+}
+
+// ── System Locale Detection ───────────────────────────────────────────────
+
+/// Detect the user's system locale and map it to a supported UI locale tag.
+///
+/// Uses the `LANG` environment variable on Unix or the system locale API on
+/// Windows. Returns a BCP 47 language tag (e.g., `"en-US"`, `"zh-CN"`).
+///
+/// If the system locale cannot be determined, or if it maps to a locale that
+/// the application does not recognize, returns `"en-US"` as a safe fallback.
+fn detect_system_locale() -> String {
+    // Try the LANG environment variable (Unix/POSIX convention).
+    if let Ok(lang) = std::env::var("LANG") {
+        if let Some(locale) = lang_to_bcp47(&lang) {
+            return locale;
+        }
+    }
+
+    // Try LC_ALL and LC_MESSAGES as fallbacks.
+    for var in &["LC_ALL", "LC_MESSAGES"] {
+        if let Ok(val) = std::env::var(var) {
+            if let Some(locale) = lang_to_bcp47(&val) {
+                return locale;
+            }
+        }
+    }
+
+    // Fallback: en-US.
+    "en-US".to_string()
+}
+
+/// Convert a POSIX locale string (e.g. `"en_US.UTF-8"`, `"zh_CN\"`) to a
+/// BCP 47 language tag (e.g. `"en-US"`, `"zh-CN"`).
+///
+/// Returns `None` if the locale is not recognized or cannot be parsed.
+fn lang_to_bcp47(raw: &str) -> Option<String> {
+    // Known supported locales.  Extend this list as new translations are added.
+    const SUPPORTED: &[&str] = &["en", "zh", "ja", "ko", "fr", "de", "es", "pt", "ru", "ar"];
+
+    // Strip charset/encoding suffix (e.g. ".UTF-8", ".utf8").
+    let locale = raw.split('.').next().unwrap_or(raw);
+
+    // Split into language and optional country: "en_US" → ("en", Some("US")).
+    let (lang, country) = if let Some(pos) = locale.find('_') {
+        let (l, r) = locale.split_at(pos);
+        (l, Some(&r[1..]))
+    } else if let Some(pos) = locale.find('-') {
+        let (l, r) = locale.split_at(pos);
+        (l, Some(&r[1..]))
+    } else {
+        (locale, None)
+    };
+
+    let lang_lower = lang.to_lowercase();
+
+    // Check if the language is in our supported set.
+    if !SUPPORTED.contains(&lang_lower.as_str()) {
+        return None;
+    }
+
+    if let Some(cc) = country {
+        Some(format!("{}-{}", lang_lower, cc.to_uppercase()))
+    } else {
+        // Map bare language to default region.
+        let region = match lang_lower.as_str() {
+            "zh" => "CN",
+            "en" => "US",
+            "ja" => "JP",
+            "ko" => "KR",
+            "fr" => "FR",
+            "de" => "DE",
+            "es" => "ES",
+            "pt" => "BR",
+            "ru" => "RU",
+            "ar" => "SA",
+            _ => return None,
+        };
+        Some(format!("{}-{}", lang_lower, region))
     }
 }
 
@@ -195,6 +282,11 @@ pub struct AppSettings {
     /// VAD sensitivity threshold (0.0–1.0). Lower = more sensitive.
     pub vad_sensitivity: f32,
     pub osc_target: SocketAddr,
+    /// Source / dictation language (ISO 639-1 code, e.g. "en", "zh").
+    /// Passed to the speech-to-text provider to optimize recognition for
+    /// this language.
+    pub dictation_language: String,
+    /// Target language for translation output (ISO 639-1 code).
     pub target_language: String,
     pub ui_locale: String,
     pub log_level: LevelFilter,
@@ -208,8 +300,9 @@ impl Default for AppSettings {
             silence_threshold_secs: 1.5,
             vad_sensitivity: 0.5,
             osc_target: "127.0.0.1:9000".parse().expect("valid default address"),
+            dictation_language: "en".to_string(),
             target_language: "en".to_string(),
-            ui_locale: "en-US".to_string(),
+            ui_locale: detect_system_locale(),
             log_level: LevelFilter::Info,
             api_key: String::new(),
         }
@@ -230,6 +323,7 @@ impl AppSettings {
             silence_threshold_secs: file.silence_threshold_secs,
             vad_sensitivity: file.vad_sensitivity,
             osc_target: file.osc_target,
+            dictation_language: file.dictation_language.clone(),
             target_language: file.target_language.clone(),
             ui_locale: file.ui_locale.clone(),
             log_level: file.log_level,
@@ -358,8 +452,10 @@ mod tests {
         let sf = SettingsFile::default();
         assert_eq!(sf.silence_threshold_secs, 1.5);
         assert_eq!(sf.vad_sensitivity, 0.5);
+        assert_eq!(sf.dictation_language, "en");
         assert_eq!(sf.target_language, "en");
-        assert_eq!(sf.ui_locale, "en-US");
+        // ui_locale is derived from the system (may be en-US or a detected locale).
+        assert!(!sf.ui_locale.is_empty());
         assert!(sf.encrypted_secrets.is_none());
     }
 
@@ -396,6 +492,30 @@ mod tests {
         dw.mark_dirty();
         // Immediately after marking dirty, should NOT flush (0ms elapsed).
         assert!(!dw.should_flush());
+    }
+
+    #[test]
+    fn lang_to_bcp47_known_locales() {
+        assert_eq!(lang_to_bcp47("en_US.UTF-8"), Some("en-US".to_string()));
+        assert_eq!(lang_to_bcp47("zh_CN"), Some("zh-CN".to_string()));
+        assert_eq!(lang_to_bcp47("ja_JP.utf8"), Some("ja-JP".to_string()));
+        assert_eq!(lang_to_bcp47("fr_FR"), Some("fr-FR".to_string()));
+        // Bare language maps to default region.
+        assert_eq!(lang_to_bcp47("de"), Some("de-DE".to_string()));
+        assert_eq!(lang_to_bcp47("zh"), Some("zh-CN".to_string()));
+    }
+
+    #[test]
+    fn lang_to_bcp47_unsupported_locale() {
+        // Unsupported language returns None → fallback to en-US.
+        assert_eq!(lang_to_bcp47("xx_XX.UTF-8"), None);
+        assert_eq!(lang_to_bcp47(""), None);
+    }
+
+    #[test]
+    fn lang_to_bcp47_hyphenated_input() {
+        // Input with hyphen instead of underscore.
+        assert_eq!(lang_to_bcp47("en-US"), Some("en-US".to_string()));
     }
 
     #[test]

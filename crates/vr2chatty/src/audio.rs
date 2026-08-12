@@ -118,7 +118,8 @@ impl AudioState {
                 resample_chunk(&input, self.native_rate, TARGET_SAMPLE_RATE)
             };
 
-            // Send to consumer; if the channel is full, drop the oldest.
+            // Send to consumer; if the channel is full, try_send returns
+            // Err(Full) and this chunk is dropped (newest is discarded).
             let _ = self.sender.try_send(output);
         }
     }
@@ -169,6 +170,14 @@ pub struct AudioCapture {
 }
 
 impl AudioCapture {
+    /// Lock the receiver slot, tolerating a poisoned mutex so a panic in one
+    /// consumer doesn't permanently break audio capture.
+    fn lock_chunk_rx(&self) -> std::sync::MutexGuard<'_, Option<mpsc::Receiver<Vec<f32>>>> {
+        self.chunk_rx
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     /// Start capturing from the default input device.
     ///
     /// Returns an `AudioCapture` that can be polled for 16 kHz mono f32
@@ -192,7 +201,7 @@ impl AudioCapture {
             device, native_rate, native_channels
         );
 
-        let (tx, rx) = mpsc::sync_channel::<Vec<f32>>(8);
+        let (tx, rx) = mpsc::sync_channel::<Vec<f32>>(64);
 
         let state = Arc::new(Mutex::new(AudioState {
             accumulator: Vec::with_capacity(native_rate as usize * 4), // ~4 seconds buffer
@@ -224,19 +233,14 @@ impl AudioCapture {
     /// Returns `None` if no chunk is available yet, or if the receiver has
     /// been taken via [`take_receiver`].
     pub fn try_recv_chunk(&self) -> Option<Vec<f32>> {
-        self.chunk_rx.lock().unwrap().as_ref()?.try_recv().ok()
+        self.lock_chunk_rx().as_ref()?.try_recv().ok()
     }
 
     /// Block until the next chunk of resampled audio is available.
     /// Returns an error if the channel is disconnected or the receiver
     /// has been taken.
     pub fn recv_chunk(&self) -> Result<Vec<f32>, mpsc::RecvError> {
-        self.chunk_rx
-            .lock()
-            .unwrap()
-            .as_ref()
-            .ok_or(mpsc::RecvError)?
-            .recv()
+        self.lock_chunk_rx().as_ref().ok_or(mpsc::RecvError)?.recv()
     }
 
     /// Get an iterator that yields available chunks without blocking.
@@ -245,7 +249,7 @@ impl AudioCapture {
         // Collect available items without blocking — after take_receiver
         // this returns empty.
         let mut items = Vec::new();
-        if let Some(rx) = self.chunk_rx.lock().unwrap().as_ref() {
+        if let Some(rx) = self.lock_chunk_rx().as_ref() {
             while let Ok(chunk) = rx.try_recv() {
                 items.push(chunk);
             }
@@ -260,7 +264,7 @@ impl AudioCapture {
     /// [`try_iter`] will return empty/error results. This is a one-shot
     /// operation; subsequent calls return `None`.
     pub fn take_receiver(&self) -> Option<mpsc::Receiver<Vec<f32>>> {
-        self.chunk_rx.lock().unwrap().take()
+        self.lock_chunk_rx().take()
     }
 
     /// Return the output sample rate (always 16000 Hz).
@@ -280,7 +284,7 @@ fn build_f32_stream(
         .build_input_stream(
             config,
             move |data: &[f32], _: &cpal::InputCallbackInfo| {
-                if let Ok(mut s) = state.lock() {
+                if let Ok(mut s) = state.try_lock() {
                     s.feed_interleaved_f32(data);
                 }
             },
@@ -301,7 +305,7 @@ fn build_i16_stream(
         .build_input_stream(
             config,
             move |data: &[i16], _: &cpal::InputCallbackInfo| {
-                if let Ok(mut s) = state.lock() {
+                if let Ok(mut s) = state.try_lock() {
                     s.feed_interleaved_i16(data);
                 }
             },
